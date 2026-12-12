@@ -1,0 +1,1257 @@
+import { createStore } from "./store.js";
+import { getDefaultProviderId, getProvider, listProviders } from "./providers/provider-registry.js";
+import {
+  computeBenchmarkPercentages,
+  computeDayKpi,
+  groupBlockItems,
+  isDayCoreComplete,
+  resolveDefaultDayKey,
+  shouldShowAltToggle,
+  shouldShowExpressToggle,
+} from "./day-view.js";
+import {
+  appendQuickTag,
+  blockLogKey,
+  buildBlockLogRecord,
+  buildCheckinLogRecord,
+  buildExerciseLogRecord,
+  checkinLogKey,
+  computeReadinessBadge,
+  exerciseLogKey,
+  extractTargetFillValue,
+} from "./logging.js";
+import { createTimerEngine, playToneBurst, TIMER_PRESETS, unlockAudio } from "./timer.js";
+
+const store = createStore();
+const timer = createTimerEngine();
+
+// Ephemeral UI state (modal focus, expanded swaps, wake lock)
+const ui = {
+  expandedSwaps: new Set(),
+  showHiddenOptBlocks: false,
+  notesTarget: null, // { kind: "exercise"|"checkin", ... }
+  timerInterval: null,
+  lastTimerRound: null,
+  lastTimerFinished: false,
+  wakeLockEnabled: false,
+  wakeLockSentinel: null,
+  toastTimer: null,
+};
+
+// Cached DOM refs
+const el = {
+  setupView: document.getElementById("setup-view"),
+  mainView: document.getElementById("main-view"),
+  setupForm: document.getElementById("setup-form"),
+  providerSelect: document.getElementById("provider-select"),
+  providerDesc: document.getElementById("provider-desc"),
+  providerFields: document.getElementById("provider-fields"),
+  setupError: document.getElementById("setup-error"),
+  setupConnectBtn: document.getElementById("setup-connect-btn"),
+  setupDemoBtn: document.getElementById("setup-demo-btn"),
+
+  appTitle: document.getElementById("app-title"),
+  weekSelect: document.getElementById("week-select"),
+  syncPill: document.getElementById("sync-pill"),
+  syncLabel: document.getElementById("sync-label"),
+  btnBenchmarks: document.getElementById("btn-benchmarks"),
+  btnTimerToggle: document.getElementById("btn-timer-toggle"),
+  btnSettings: document.getElementById("btn-settings"),
+  dayPills: document.getElementById("day-pills"),
+  dayKpi: document.getElementById("day-kpi"),
+  toggleExpress: document.getElementById("toggle-express"),
+  toggleAlt: document.getElementById("toggle-alt"),
+  dayContent: document.getElementById("day-content"),
+
+  timerDrawer: document.getElementById("timer-drawer"),
+  timerPresets: document.getElementById("timer-presets"),
+  timerReadout: document.getElementById("timer-readout"),
+  timerSub: document.getElementById("timer-sub"),
+  timerStartBtn: document.getElementById("timer-start-btn"),
+  timerResetBtn: document.getElementById("timer-reset-btn"),
+  timerCloseBtn: document.getElementById("timer-close-btn"),
+  timerWakelock: document.getElementById("timer-wakelock"),
+
+  notesModal: document.getElementById("notes-modal"),
+  notesSheet: document.getElementById("notes-modal-sheet"),
+  notesTitle: document.getElementById("notes-modal-title"),
+  notesSub: document.getElementById("notes-modal-sub"),
+  notesQuickTags: document.getElementById("notes-quick-tags"),
+  notesTextarea: document.getElementById("notes-textarea"),
+  notesSaveBtn: document.getElementById("notes-save-btn"),
+  notesCancelBtn: document.getElementById("notes-cancel-btn"),
+
+  benchmarksModal: document.getElementById("benchmarks-modal"),
+  benchmarksBody: document.getElementById("benchmarks-body"),
+  benchCloseBtn: document.getElementById("bench-close-btn"),
+
+  settingsModal: document.getElementById("settings-modal"),
+  settingsProviderLabel: document.getElementById("settings-provider-label"),
+  settingsLastSync: document.getElementById("settings-last-sync"),
+  settingsOutboxCount: document.getElementById("settings-outbox-count"),
+  settingsRefreshBtn: document.getElementById("settings-refresh-btn"),
+  settingsCopyPairBtn: document.getElementById("settings-copy-pair-btn"),
+  settingsFeedback: document.getElementById("settings-feedback"),
+  settingsDisconnectBtn: document.getElementById("settings-disconnect-btn"),
+  settingsCloseBtn: document.getElementById("settings-close-btn"),
+
+  toast: document.getElementById("toast"),
+};
+
+function esc(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function showToast(msg, durationMs = 2400) {
+  el.toast.textContent = msg;
+  el.toast.classList.remove("hidden");
+  clearTimeout(ui.toastTimer);
+  ui.toastTimer = setTimeout(() => el.toast.classList.add("hidden"), durationMs);
+}
+
+/* ---------------- Setup / Pairing ---------------- */
+
+function renderSetupProviders(selectedId = getDefaultProviderId(), prefillConfig = {}) {
+  const list = listProviders({ includeDemo: false });
+  el.providerSelect.innerHTML = list
+    .map((p) => `<option value="${esc(p.id)}" ${p.id === selectedId ? "selected" : ""}>${esc(p.label)}</option>`)
+    .join("");
+  renderProviderFields(el.providerSelect.value, prefillConfig);
+}
+
+function renderProviderFields(providerId, prefillConfig = {}) {
+  const provider = getProvider(providerId);
+  if (!provider) return;
+  el.providerDesc.textContent = provider.description;
+  el.providerFields.innerHTML = provider.configFields
+    .map(
+      (f) => `
+      <label class="field-label" for="cfg-${esc(f.key)}">${esc(f.label)}</label>
+      <input
+        id="cfg-${esc(f.key)}"
+        name="${esc(f.key)}"
+        type="${esc(f.type || "text")}"
+        class="input-control"
+        placeholder="${esc(f.placeholder || "")}"
+        value="${esc(prefillConfig[f.key] || "")}"
+        autocomplete="${esc(f.autocomplete || "off")}"
+        ${f.required ? "required" : ""}
+      />`
+    )
+    .join("");
+}
+
+async function handlePairSubmit(ev) {
+  ev.preventDefault();
+  el.setupError.classList.add("hidden");
+  const providerId = el.providerSelect.value;
+  const provider = getProvider(providerId);
+  if (!provider) return;
+
+  const config = {};
+  for (const f of provider.configFields) {
+    const input = document.getElementById(`cfg-${f.key}`);
+    config[f.key] = input ? input.value.trim() : "";
+  }
+
+  const check = provider.validateConfig(config);
+  if (!check.ok) {
+    el.setupError.textContent = check.error;
+    el.setupError.classList.remove("hidden");
+    return;
+  }
+
+  el.setupConnectBtn.disabled = true;
+  el.setupConnectBtn.textContent = "Connecting...";
+  try {
+    await store.connect(providerId, config);
+    showToast("Connected & plan synced!");
+  } catch (err) {
+    el.setupError.textContent = err && err.message ? err.message : String(err);
+    el.setupError.classList.remove("hidden");
+  } finally {
+    el.setupConnectBtn.disabled = false;
+    el.setupConnectBtn.textContent = "Connect & Sync Plan";
+  }
+}
+
+async function handleTryDemo() {
+  el.setupError.classList.add("hidden");
+  el.setupDemoBtn.disabled = true;
+  try {
+    await store.connect("local-demo", {});
+    showToast("Loaded offline demo workout");
+  } catch (err) {
+    el.setupError.textContent = err && err.message ? err.message : String(err);
+    el.setupError.classList.remove("hidden");
+  } finally {
+    el.setupDemoBtn.disabled = false;
+  }
+}
+
+/* ---------------- Main Render ---------------- */
+
+function getActiveWeekObj(state) {
+  if (!state.bundle || !state.bundle.weeks.length) return null;
+  return (
+    state.bundle.weeks.find((w) => Number(w.week) === Number(state.activeWeek)) ||
+    state.bundle.weeks[state.bundle.weeks.length - 1]
+  );
+}
+
+function render(state) {
+  if (!state.bundle || !state.providerId) {
+    el.setupView.classList.remove("hidden");
+    el.mainView.classList.add("hidden");
+    document.title = "Workout Coach PWA";
+    return;
+  }
+
+  el.setupView.classList.add("hidden");
+  el.mainView.classList.remove("hidden");
+
+  const { bundle, logsByKey, expressMode, altMode } = state;
+  const meta = bundle.meta;
+  const weekObj = getActiveWeekObj(state);
+  if (!weekObj) return;
+
+  const activeDayKey = resolveDefaultDayKey(weekObj, logsByKey, state.dayOverride);
+  const dayObj = weekObj.days.find((d) => d.day_key === activeDayKey) || weekObj.days[0];
+
+  // Header & Title
+  el.appTitle.textContent = meta.app_title;
+  document.title = meta.app_title;
+
+  // Week Selector (desc order so newest week is top; compact W1/W2 label prevents mobile wrap)
+  const sortedWeeks = bundle.weeks.slice().sort((a, b) => Number(b.week) - Number(a.week));
+  el.weekSelect.innerHTML = sortedWeeks
+    .map(
+      (w) =>
+        `<option value="${w.week}" ${Number(w.week) === Number(weekObj.week) ? "selected" : ""}>W${esc(
+          w.week
+        )}</option>`
+    )
+    .join("");
+
+  // Sync status pill
+  const pendingCount = Object.keys(state.outbox || {}).length;
+  el.syncPill.className = "sync-pill";
+  if (state.providerId === "local-demo") {
+    el.syncPill.classList.add("sync-synced");
+    el.syncLabel.textContent = "Demo";
+  } else if (state.syncState === "saving") {
+    el.syncPill.classList.add("sync-saving");
+    el.syncLabel.textContent = "Saving…";
+  } else if (pendingCount > 0) {
+    el.syncPill.classList.add("sync-pending");
+    el.syncLabel.textContent = `Pending (${pendingCount})`;
+  } else if (state.syncState === "error") {
+    el.syncPill.classList.add("sync-error");
+    el.syncLabel.textContent = "Sync Error";
+  } else {
+    el.syncPill.classList.add("sync-synced");
+    el.syncLabel.textContent = "Synced";
+  }
+
+  // Benchmarks button visibility
+  el.btnBenchmarks.classList.toggle("hidden", !bundle.benchmarks || bundle.benchmarks.length === 0);
+
+  // Day switcher pills
+  el.dayPills.innerHTML = weekObj.days
+    .map((d) => {
+      const active = d.day_key === dayObj.day_key;
+      const done = isDayCoreComplete(weekObj.week, d, logsByKey);
+      return `<button type="button" class="day-pill ${active ? "active" : ""}" data-day-key="${esc(d.day_key)}">
+        ${done ? '<span class="day-dot" aria-label="Completed"></span>' : ""}
+        <span>${esc(d.short_label || d.label)}</span>
+      </button>`;
+    })
+    .join("");
+
+  // Mode toggles & KPI
+  const kpi = computeDayKpi(weekObj.week, dayObj, logsByKey, { expressMode });
+  el.dayKpi.textContent = `${kpi.done}/${kpi.total} Done (${kpi.pct}%)`;
+
+  const showExp = shouldShowExpressToggle(weekObj);
+  el.toggleExpress.classList.toggle("hidden", !showExp);
+  el.toggleExpress.setAttribute("aria-pressed", String(expressMode));
+
+  const showAlt = shouldShowAltToggle(meta, weekObj);
+  el.toggleAlt.classList.toggle("hidden", !showAlt);
+  el.toggleAlt.textContent = (meta.alt_mode && meta.alt_mode.short_label) || "Alt Swap";
+  el.toggleAlt.setAttribute("aria-pressed", String(altMode));
+
+  // Render Active Day Content (never clobber an actively focused numeric input mid-keystroke)
+  const typingInDayInput =
+    document.activeElement &&
+    el.dayContent.contains(document.activeElement) &&
+    document.activeElement.matches("[data-log-field]");
+  if (!typingInDayInput) {
+    renderDayContent(weekObj, dayObj, meta, logsByKey, { expressMode, altMode });
+  }
+  renderSettingsMeta(state);
+}
+
+function renderDayContent(weekObj, dayObj, meta, logsByKey, { expressMode, altMode }) {
+  const parts = [];
+
+  // 1. Day Header Banner
+  parts.push(`
+    <section class="day-banner-card">
+      <h2 class="day-banner-title">${esc(dayObj.banner || dayObj.label)}</h2>
+      ${dayObj.cue ? `<p class="day-banner-cue">${esc(dayObj.cue)}</p>` : ""}
+      ${expressMode && dayObj.express_tip ? `<div class="express-banner">⚡ ${esc(dayObj.express_tip)}</div>` : ""}
+      ${
+        altMode && meta.alt_mode && meta.alt_mode.banner
+          ? `<div class="alert alert-amber">${esc(meta.alt_mode.banner)}</div>`
+          : ""
+      }
+    </section>
+  `);
+
+  // 2. Workout Blocks
+  const hiddenOptBlocks = [];
+  for (const blk of dayObj.blocks || []) {
+    const isOpt = String(blk.tag || "CORE").toUpperCase() === "OPT";
+    if (expressMode && isOpt && !ui.showHiddenOptBlocks) {
+      hiddenOptBlocks.push(blk);
+      continue;
+    }
+    parts.push(renderBlockCard(weekObj, dayObj, blk, meta, logsByKey, { altMode }));
+  }
+
+  if (hiddenOptBlocks.length > 0) {
+    parts.push(`
+      <button type="button" class="opt-reveal-btn" data-action="reveal-opt">
+        + Show ${hiddenOptBlocks.length} hidden [OPT] block${hiddenOptBlocks.length > 1 ? "s" : ""}
+      </button>
+    `);
+  } else if (expressMode && ui.showHiddenOptBlocks) {
+    parts.push(`
+      <button type="button" class="opt-reveal-btn" data-action="hide-opt">
+        Hide [OPT] blocks (Express)
+      </button>
+    `);
+  }
+
+  // 3. Configurable Daily Check-In Card
+  parts.push(renderCheckinCard(weekObj, dayObj, meta, logsByKey));
+
+  el.dayContent.innerHTML = parts.join("");
+}
+
+function renderBlockCard(weekObj, dayObj, blk, meta, logsByKey, { altMode }) {
+  const bKey = blockLogKey(weekObj.week, dayObj.day_key, blk.block_key);
+  const bLog = logsByKey[bKey];
+  const isDone = Boolean(bLog && bLog.done === true);
+  const isOpt = String(blk.tag || "CORE").toUpperCase() === "OPT";
+  const swapId = `${weekObj.week}|${dayObj.day_key}|${blk.block_key}`;
+  const swapOpen = altMode || ui.expandedSwaps.has(swapId);
+  const formatLabel =
+    blk.format && blk.format !== "straight_sets" && blk.format !== "notes_block"
+      ? blk.format.replace("_", " ").toUpperCase()
+      : "";
+
+  const groups = groupBlockItems(blk.items || []);
+  const itemsHtml = groups
+    .map((grp) => renderItemGroup(weekObj, dayObj, blk, grp, meta, logsByKey))
+    .join("");
+
+  const swapLabelRaw = (meta.alt_mode && meta.alt_mode.short_label) || "Alt";
+  const swapToggleLabel = /swap$/i.test(swapLabelRaw) ? swapLabelRaw : `${swapLabelRaw} swap`;
+
+  return `
+    <article class="block-card ${isDone ? "is-done" : ""}" data-block-key="${esc(blk.block_key)}">
+      <div class="block-header">
+        <div class="block-title-wrap">
+          <div class="block-badges">
+            <span class="badge ${isOpt ? "badge-opt" : "badge-core"}">${isOpt ? "OPT" : "CORE"}</span>
+            ${formatLabel ? `<span class="badge badge-format">${esc(formatLabel)}</span>` : ""}
+          </div>
+          <h3 class="block-title">${esc(blk.title)}</h3>
+        </div>
+        <button
+          type="button"
+          class="done-btn ${isDone ? "checked" : ""}"
+          data-action="toggle-block-done"
+          data-block-key="${esc(blk.block_key)}"
+          aria-pressed="${isDone}"
+        >
+          ${isDone ? "✓ Done" : "Done"}
+        </button>
+      </div>
+      <div class="block-body">
+        ${
+          blk.alt_swap
+            ? swapOpen
+              ? `<div class="alt-swap-box"><strong>${esc(swapLabelRaw)}:</strong> ${esc(blk.alt_swap)}</div>`
+              : `<button type="button" class="alt-swap-toggle" data-action="toggle-swap" data-swap-id="${esc(
+                  swapId
+                )}">Show ${esc(swapToggleLabel)} ▾</button>`
+            : ""
+        }
+        ${itemsHtml}
+      </div>
+    </article>
+  `;
+}
+
+function renderItemGroup(weekObj, dayObj, blk, grp, meta, logsByKey) {
+  if (grp.type === "wave") {
+    const first = grp.items[0];
+    const headerLines = (first.display_lines || []).map((ln, idx) =>
+      idx === 0
+        ? `<div class="ex-wave-header">${esc(ln)}</div>`
+        : `<div class="ex-line-bullet">${esc(ln)}</div>`
+    );
+    const waveRowsHtml = grp.items
+      .map((item) => renderExerciseControls(weekObj, dayObj, blk, item, meta, logsByKey, { compactWave: true }))
+      .join("");
+    return `<div class="ex-item">${headerLines.join("")}${waveRowsHtml}</div>`;
+  }
+
+  const item = grp.items[0];
+  const lines = item.display_lines && item.display_lines.length ? item.display_lines : [item.display_title || item.exercise];
+  const linesHtml = lines
+    .map((ln, idx) =>
+      idx === 0 && !ln.startsWith("•")
+        ? `<div class="ex-line-main">${esc(ln)}</div>`
+        : `<div class="ex-line-bullet">${esc(ln)}</div>`
+    )
+    .join("");
+  return `<div class="ex-item">
+    <div class="ex-lines">${linesHtml}</div>
+    ${renderExerciseControls(weekObj, dayObj, blk, item, meta, logsByKey, { compactWave: false })}
+  </div>`;
+}
+
+function renderExerciseControls(weekObj, dayObj, blk, item, meta, logsByKey, { compactWave }) {
+  const exKey = exerciseLogKey(weekObj.week, dayObj.day_key, blk.block_key, item.row_idx);
+  const exLog = logsByKey[exKey] || {};
+  const fillVal = extractTargetFillValue(item.target_load);
+  const hasNotes = Boolean(exLog.notes && exLog.notes.trim());
+  const rxPills = [];
+  if (item.sets !== "" && item.sets !== undefined && item.reps) {
+    rxPills.push(`<span class="rx-pill">${esc(item.sets)}×${esc(item.reps)}</span>`);
+  } else if (item.reps) {
+    rxPills.push(`<span class="rx-pill">${esc(item.reps)}</span>`);
+  }
+  if (item.target_load) {
+    rxPills.push(`<span class="rx-pill rx-pill-target">${esc(item.target_load)}${/^\d/.test(item.target_load) ? " " + esc(meta.unit) : ""}</span>`);
+  }
+  if (item.target_effort) {
+    rxPills.push(`<span class="rx-pill">${esc(meta.effort_label)} ${esc(item.target_effort)}</span>`);
+  }
+
+  // On wave items, show the shared Notes trigger only on the first row (mirrors visual Col J wave merge)
+  const showNotesBtn = !compactWave || item.wave_is_first;
+  const hideNumericInputs = blk.format === "notes_block";
+
+  return `
+    <div class="ex-rx-row">${rxPills.join("")}</div>
+    ${item.cues && !compactWave ? `<div class="ex-cue">${esc(item.cues)}</div>` : ""}
+    ${
+      hideNumericInputs
+        ? ""
+        : `<div class="log-inputs-row">
+      <div class="mini-field">
+        <label>Actual ${esc(meta.unit)}</label>
+        <input
+          type="text"
+          inputmode="decimal"
+          class="mini-input"
+          data-log-field="actual_load"
+          data-block-key="${esc(blk.block_key)}"
+          data-row-idx="${item.row_idx}"
+          placeholder="${esc(item.target_load || meta.unit)}"
+          value="${esc(exLog.actual_load || "")}"
+        />
+      </div>
+      <div class="mini-field">
+        <label>${esc(meta.effort_label)}</label>
+        <input
+          type="text"
+          inputmode="decimal"
+          class="mini-input"
+          data-log-field="actual_effort"
+          data-block-key="${esc(blk.block_key)}"
+          data-row-idx="${item.row_idx}"
+          placeholder="${esc(item.target_effort || meta.effort_label)}"
+          value="${esc(exLog.actual_effort || "")}"
+        />
+      </div>
+      ${
+        fillVal
+          ? `<button type="button" class="fill-target-btn" data-action="fill-target" data-block-key="${esc(
+              blk.block_key
+            )}" data-row-idx="${item.row_idx}" data-fill-val="${esc(fillVal)}">= ${esc(fillVal)}</button>`
+          : `<div></div>`
+      }
+    </div>`
+    }
+    ${
+      showNotesBtn
+        ? `<button
+            type="button"
+            class="notes-trigger-btn ${hasNotes ? "has-notes" : ""}"
+            data-action="open-ex-notes"
+            data-block-key="${esc(blk.block_key)}"
+            data-row-idx="${item.row_idx}"
+          >${hasNotes ? esc(exLog.notes) : "✎ Tap to write results / multi-line notes..."}</button>`
+        : ""
+    }
+  `;
+}
+
+function renderCheckinCard(weekObj, dayObj, meta, logsByKey) {
+  const schema = meta.checkin_schema || {};
+  const cKey = checkinLogKey(weekObj.week, dayObj.day_key);
+  const cLog = logsByKey[cKey] || { day_status: "", metrics: {}, feeling: null, notes: "" };
+  const badge = computeReadinessBadge(cLog.metrics || {}, schema);
+
+  const statusesHtml = (schema.statuses || [])
+    .map(
+      (st) => `
+      <button
+        type="button"
+        class="status-pill ${cLog.day_status === st ? "selected" : ""}"
+        data-action="checkin-status"
+        data-status="${esc(st)}"
+      >${esc(st.replace("_", " "))}</button>`
+    )
+    .join("");
+
+  const metricsHtml = (schema.metrics || [])
+    .map((m) => {
+      const curVal = cLog.metrics && cLog.metrics[m.key] !== undefined ? Number(cLog.metrics[m.key]) : null;
+      const chips = [];
+      for (let v = Number(m.min); v <= Number(m.max); v++) {
+        let selCls = "";
+        if (curVal === v) {
+          if (m.red_at !== undefined && v >= Number(m.red_at)) selCls = "selected-red";
+          else if (m.amber_at !== undefined && v >= Number(m.amber_at)) selCls = "selected-amber";
+          else if (m.amber_at !== undefined) selCls = "selected-green";
+          else selCls = "selected-primary";
+        }
+        chips.push(
+          `<button type="button" class="score-chip ${selCls}" data-action="checkin-metric" data-metric-key="${esc(
+            m.key
+          )}" data-score="${v}">${v}</button>`
+        );
+      }
+      const gridCls = Number(m.max) - Number(m.min) <= 5 ? "metric-chips metric-chips-5" : "metric-chips";
+      return `
+        <div>
+          <div class="checkin-section-label">
+            <span>${esc(m.label)} (${m.min}–${m.max})</span>
+            <span>${curVal !== null ? `${curVal}/${m.max}` : "Unlogged"}</span>
+          </div>
+          <div class="${gridCls}">${chips.join("")}</div>
+        </div>
+      `;
+    })
+    .join("");
+
+  let feelingHtml = "";
+  if (schema.feeling) {
+    const fDef = schema.feeling;
+    const fVal = cLog.feeling !== null && cLog.feeling !== undefined ? Number(cLog.feeling) : null;
+    const fChips = [];
+    for (let v = Number(fDef.min || 1); v <= Number(fDef.max || 5); v++) {
+      fChips.push(
+        `<button type="button" class="score-chip ${fVal === v ? "selected-primary" : ""}" data-action="checkin-feeling" data-score="${v}">${v}</button>`
+      );
+    }
+    feelingHtml = `
+      <div>
+        <div class="checkin-section-label">
+          <span>${esc(fDef.label || "Feeling")} (${fDef.min || 1}–${fDef.max || 5})</span>
+          <span>${fVal !== null ? `${fVal}/${fDef.max || 5}` : "Unlogged"}</span>
+        </div>
+        <div class="metric-chips metric-chips-5">${fChips.join("")}</div>
+      </div>
+    `;
+  }
+
+  const hasNotes = Boolean(cLog.notes && cLog.notes.trim());
+
+  return `
+    <section class="checkin-card" aria-label="Daily Check-In">
+      <div class="checkin-head">
+        <h2>Daily Check-In — ${esc(dayObj.short_label || dayObj.label)}</h2>
+        <span class="readiness-badge readiness-${esc(badge.level)}">${esc(badge.label)}</span>
+      </div>
+
+      <div>
+        <div class="checkin-section-label"><span>Day Status</span></div>
+        <div class="status-pills">${statusesHtml}</div>
+      </div>
+
+      ${metricsHtml}
+      ${feelingHtml}
+
+      <div>
+        <div class="checkin-section-label"><span>Session Notes</span></div>
+        <button
+          type="button"
+          class="notes-trigger-btn ${hasNotes ? "has-notes" : ""}"
+          data-action="open-checkin-notes"
+        >${hasNotes ? esc(cLog.notes) : esc(schema.notes_placeholder || "Tap to write multi-line session notes...")}</button>
+      </div>
+
+      <button type="button" class="btn btn-primary btn-full" data-action="sync-checkin-now">
+        Save &amp; Sync Check-In
+      </button>
+    </section>
+  `;
+}
+
+/* ---------------- Notes Modal (Full-Screen Multi-Line + VisualViewport) ---------------- */
+
+function openNotesModal(target) {
+  ui.notesTarget = target;
+  el.notesTitle.textContent = target.title;
+  el.notesSub.textContent = target.subtitle || "";
+  el.notesTextarea.value = target.initialText || "";
+
+  const tags = Array.isArray(target.quickTags) ? target.quickTags : [];
+  if (tags.length > 0) {
+    el.notesQuickTags.innerHTML = tags
+      .map((t) => `<button type="button" class="quick-tag-chip" data-quick-tag="${esc(t)}">+ ${esc(t)}</button>`)
+      .join("");
+    el.notesQuickTags.classList.remove("hidden");
+  } else {
+    el.notesQuickTags.innerHTML = "";
+    el.notesQuickTags.classList.add("hidden");
+  }
+
+  el.notesModal.classList.remove("hidden");
+  syncNotesViewportHeight();
+  setTimeout(() => el.notesTextarea.focus(), 50);
+}
+
+function closeNotesModal() {
+  ui.notesTarget = null;
+  el.notesModal.classList.add("hidden");
+  el.notesSheet.style.height = "";
+}
+
+function persistNotesDraft(immediate = false) {
+  if (!ui.notesTarget) return;
+  const state = store.getState();
+  const weekObj = getActiveWeekObj(state);
+  if (!weekObj) return;
+  const activeDayKey = resolveDefaultDayKey(weekObj, state.logsByKey, state.dayOverride);
+  const dayObj = weekObj.days.find((d) => d.day_key === activeDayKey);
+  if (!dayObj) return;
+
+  const text = el.notesTextarea.value;
+  if (ui.notesTarget.kind === "exercise") {
+    const blk = dayObj.blocks.find((b) => b.block_key === ui.notesTarget.blockKey);
+    const item = blk && blk.items.find((it) => it.row_idx === ui.notesTarget.rowIdx);
+    if (!blk || !item) return;
+    const prev = state.logsByKey[exerciseLogKey(weekObj.week, dayObj.day_key, blk.block_key, item.row_idx)] || {};
+    store.upsertLocalLog(
+      buildExerciseLogRecord({
+        week: weekObj.week,
+        dayKey: dayObj.day_key,
+        blockKey: blk.block_key,
+        rowIdx: item.row_idx,
+        exercise: item.exercise,
+        actualLoad: prev.actual_load || "",
+        actualEffort: prev.actual_effort || "",
+        notes: text,
+        visualRow: item.visual_row,
+        visualNotesRow: item.visual_notes_row,
+        visualTab: weekObj.visual_tab,
+        expressMode: state.expressMode,
+        altMode: state.altMode,
+      }),
+      { immediate }
+    );
+  } else if (ui.notesTarget.kind === "checkin") {
+    const prev = state.logsByKey[checkinLogKey(weekObj.week, dayObj.day_key)] || {};
+    store.upsertLocalLog(
+      buildCheckinLogRecord({
+        week: weekObj.week,
+        dayKey: dayObj.day_key,
+        dayStatus: prev.day_status || "",
+        metrics: prev.metrics || {},
+        feeling: prev.feeling ?? null,
+        notes: text,
+        visualRow: dayObj.visual_checkin_row,
+        visualTab: weekObj.visual_tab,
+        expressMode: state.expressMode,
+        altMode: state.altMode,
+      }),
+      { immediate }
+    );
+  }
+}
+
+function syncNotesViewportHeight() {
+  if (el.notesModal.classList.contains("hidden")) return;
+  if (window.visualViewport) {
+    el.notesSheet.style.height = `${Math.floor(window.visualViewport.height * 0.96)}px`;
+  }
+}
+
+/* ---------------- Benchmarks Modal ---------------- */
+
+function renderBenchmarksModal() {
+  const state = store.getState();
+  const benches = (state.bundle && state.bundle.benchmarks) || [];
+  el.benchmarksBody.innerHTML = benches
+    .map((b) => {
+      const pcts = computeBenchmarkPercentages(b);
+      const grid = pcts.length
+        ? `<div class="bench-grid">${pcts
+            .map(
+              (p) =>
+                `<div class="bench-cell"><span class="bench-pct">${p.pct}%</span><span class="bench-val">${esc(
+                  p.label
+                )}</span></div>`
+            )
+            .join("")}</div>`
+        : "";
+      return `
+        <div class="bench-card">
+          <div class="bench-top">
+            <span class="bench-move">${esc(b.movement)}</span>
+            <span class="bench-max">${esc(b.working_max ?? "—")} ${esc(b.unit || "")}${
+              b.all_time_pr ? ` · PR ${esc(b.all_time_pr)}` : ""
+            }</span>
+          </div>
+          <div class="muted-sm">${esc(b.category)}${b.confidence ? ` · ${esc(b.confidence)}` : ""}${
+            b.round_step ? ` · ${b.round_step} ${esc(b.unit)} step` : ""
+          }</div>
+          ${grid}
+        </div>
+      `;
+    })
+    .join("");
+  el.benchmarksModal.classList.remove("hidden");
+}
+
+/* ---------------- Settings Modal ---------------- */
+
+function renderSettingsMeta(state) {
+  const provider = store.getActiveProvider();
+  el.settingsProviderLabel.textContent = provider ? provider.label : "Not connected";
+  el.settingsLastSync.textContent = state.lastSyncedAt
+    ? new Date(state.lastSyncedAt).toLocaleString()
+    : "Not synced yet";
+  el.settingsOutboxCount.textContent = String(Object.keys(state.outbox || {}).length);
+  el.settingsCopyPairBtn.classList.toggle("hidden", state.providerId === "local-demo");
+}
+
+/* ---------------- Timer UI ---------------- */
+
+function renderTimerPresets() {
+  const mode = timer.getMode();
+  const cur = timer.getPreset();
+  document.querySelectorAll(".timer-mode-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.timerMode === mode);
+  });
+  el.timerPresets.innerHTML = (TIMER_PRESETS[mode] || [])
+    .map(
+      (p) =>
+        `<button type="button" class="timer-preset-btn ${p.id === cur.id ? "active" : ""}" data-preset-id="${esc(
+          p.id
+        )}">${esc(p.label)}</button>`
+    )
+    .join("");
+}
+
+function tickTimerUi() {
+  const snap = timer.getSnapshot();
+  el.timerReadout.textContent = snap.displayClock;
+  el.timerSub.textContent = snap.subtitle;
+  el.timerStartBtn.textContent = snap.running ? "Pause" : snap.finished ? "Restart" : "Start";
+  el.timerDrawer.classList.toggle("timer-done", snap.finished);
+
+  if (snap.mode === "emom" && snap.running && ui.lastTimerRound !== null && snap.currentRound !== ui.lastTimerRound) {
+    playToneBurst(1, 740);
+  }
+  if (snap.finished && !ui.lastTimerFinished) {
+    playToneBurst(3, 980);
+    if (navigator.vibrate) navigator.vibrate([150, 80, 150]);
+  }
+  ui.lastTimerRound = snap.currentRound;
+  ui.lastTimerFinished = snap.finished;
+}
+
+function ensureTimerTicker() {
+  if (!ui.timerInterval) {
+    ui.timerInterval = setInterval(tickTimerUi, 200);
+  }
+}
+
+async function applyWakeLock(enable) {
+  ui.wakeLockEnabled = enable;
+  el.timerWakelock.setAttribute("aria-pressed", String(enable));
+  if (!("wakeLock" in navigator)) {
+    if (enable) showToast("Screen Wake Lock not supported on this browser");
+    return;
+  }
+  try {
+    if (enable) {
+      ui.wakeLockSentinel = await navigator.wakeLock.request("screen");
+    } else if (ui.wakeLockSentinel) {
+      await ui.wakeLockSentinel.release();
+      ui.wakeLockSentinel = null;
+    }
+  } catch {
+    // Browser may deny wake lock if battery saver is active
+  }
+}
+
+/* ---------------- Event Delegation ---------------- */
+
+function getCurrentContext() {
+  const state = store.getState();
+  const weekObj = getActiveWeekObj(state);
+  if (!weekObj) return null;
+  const activeDayKey = resolveDefaultDayKey(weekObj, state.logsByKey, state.dayOverride);
+  const dayObj = weekObj.days.find((d) => d.day_key === activeDayKey);
+  return dayObj ? { state, weekObj, dayObj } : null;
+}
+
+el.providerSelect.addEventListener("change", () => renderProviderFields(el.providerSelect.value));
+el.setupForm.addEventListener("submit", handlePairSubmit);
+el.setupDemoBtn.addEventListener("click", handleTryDemo);
+
+el.weekSelect.addEventListener("change", () => {
+  ui.showHiddenOptBlocks = false;
+  store.setActiveWeek(el.weekSelect.value);
+});
+
+el.dayPills.addEventListener("click", (ev) => {
+  const btn = ev.target.closest("[data-day-key]");
+  if (!btn) return;
+  ui.showHiddenOptBlocks = false;
+  store.setSelectedDay(btn.dataset.dayKey);
+});
+
+el.toggleExpress.addEventListener("click", () => {
+  ui.showHiddenOptBlocks = false;
+  store.toggleExpressMode();
+});
+
+el.toggleAlt.addEventListener("click", () => store.toggleAltMode());
+
+el.syncPill.addEventListener("click", async () => {
+  if (store.getState().providerId === "local-demo") {
+    showToast("Offline Demo mode — open Settings to connect Google Sheets");
+    return;
+  }
+  const ok = await store.refresh();
+  showToast(ok ? "Synced with backend" : store.getState().syncError || "Sync failed (saved locally)");
+});
+
+el.btnBenchmarks.addEventListener("click", renderBenchmarksModal);
+el.benchCloseBtn.addEventListener("click", () => el.benchmarksModal.classList.add("hidden"));
+el.benchmarksModal.addEventListener("click", (ev) => {
+  if (ev.target === el.benchmarksModal) el.benchmarksModal.classList.add("hidden");
+});
+
+el.btnTimerToggle.addEventListener("click", () => {
+  const opening = el.timerDrawer.classList.toggle("hidden");
+  el.btnTimerToggle.classList.toggle("active", !opening);
+  if (!opening) {
+    renderTimerPresets();
+    tickTimerUi();
+    ensureTimerTicker();
+  }
+});
+
+el.timerCloseBtn.addEventListener("click", () => {
+  el.timerDrawer.classList.add("hidden");
+  el.btnTimerToggle.classList.remove("active");
+});
+
+document.querySelectorAll(".timer-mode-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    timer.setMode(btn.dataset.timerMode);
+    ui.lastTimerRound = null;
+    ui.lastTimerFinished = false;
+    renderTimerPresets();
+    tickTimerUi();
+  });
+});
+
+el.timerPresets.addEventListener("click", (ev) => {
+  const btn = ev.target.closest("[data-preset-id]");
+  if (!btn) return;
+  timer.setPreset(btn.dataset.presetId);
+  ui.lastTimerRound = null;
+  ui.lastTimerFinished = false;
+  renderTimerPresets();
+  tickTimerUi();
+});
+
+el.timerStartBtn.addEventListener("click", () => {
+  unlockAudio();
+  const snap = timer.getSnapshot();
+  if (snap.running) timer.pause();
+  else {
+    ui.lastTimerFinished = false;
+    timer.start();
+    ensureTimerTicker();
+  }
+  tickTimerUi();
+});
+
+el.timerResetBtn.addEventListener("click", () => {
+  timer.reset();
+  ui.lastTimerRound = null;
+  ui.lastTimerFinished = false;
+  tickTimerUi();
+});
+
+el.timerWakelock.addEventListener("click", () => applyWakeLock(!ui.wakeLockEnabled));
+
+// Day content clicks (block done, fill target, swaps, notes triggers, check-in chips)
+el.dayContent.addEventListener("click", async (ev) => {
+  const target = ev.target.closest("[data-action]");
+  if (!target) return;
+  const ctx = getCurrentContext();
+  if (!ctx) return;
+  const { state, weekObj, dayObj } = ctx;
+  const action = target.dataset.action;
+
+  if (action === "toggle-block-done") {
+    const blk = dayObj.blocks.find((b) => b.block_key === target.dataset.blockKey);
+    if (!blk) return;
+    const prev = state.logsByKey[blockLogKey(weekObj.week, dayObj.day_key, blk.block_key)];
+    const nextDone = !(prev && prev.done === true);
+    store.upsertLocalLog(
+      buildBlockLogRecord({
+        week: weekObj.week,
+        dayKey: dayObj.day_key,
+        blockKey: blk.block_key,
+        blockTitle: blk.title,
+        done: nextDone,
+        visualRow: blk.visual_checkbox_row,
+        visualTab: weekObj.visual_tab,
+        expressMode: state.expressMode,
+        altMode: state.altMode,
+      }),
+      { immediate: true }
+    );
+  } else if (action === "toggle-swap") {
+    const sid = target.dataset.swapId;
+    if (ui.expandedSwaps.has(sid)) ui.expandedSwaps.delete(sid);
+    else ui.expandedSwaps.add(sid);
+    render(store.getState());
+  } else if (action === "reveal-opt") {
+    ui.showHiddenOptBlocks = true;
+    render(store.getState());
+  } else if (action === "hide-opt") {
+    ui.showHiddenOptBlocks = false;
+    render(store.getState());
+  } else if (action === "fill-target") {
+    const blkKey = target.dataset.blockKey;
+    const rowIdx = Number(target.dataset.rowIdx);
+    const blk = dayObj.blocks.find((b) => b.block_key === blkKey);
+    const item = blk && blk.items.find((it) => it.row_idx === rowIdx);
+    if (!blk || !item) return;
+    const prev = state.logsByKey[exerciseLogKey(weekObj.week, dayObj.day_key, blkKey, rowIdx)] || {};
+    store.upsertLocalLog(
+      buildExerciseLogRecord({
+        week: weekObj.week,
+        dayKey: dayObj.day_key,
+        blockKey: blkKey,
+        rowIdx,
+        exercise: item.exercise,
+        actualLoad: target.dataset.fillVal,
+        actualEffort: prev.actual_effort || "",
+        notes: prev.notes || "",
+        visualRow: item.visual_row,
+        visualNotesRow: item.visual_notes_row,
+        visualTab: weekObj.visual_tab,
+        expressMode: state.expressMode,
+        altMode: state.altMode,
+      }),
+      { immediate: false }
+    );
+  } else if (action === "open-ex-notes") {
+    const blkKey = target.dataset.blockKey;
+    const rowIdx = Number(target.dataset.rowIdx);
+    const blk = dayObj.blocks.find((b) => b.block_key === blkKey);
+    const item = blk && blk.items.find((it) => it.row_idx === rowIdx);
+    if (!blk || !item) return;
+    const prev = state.logsByKey[exerciseLogKey(weekObj.week, dayObj.day_key, blkKey, rowIdx)] || {};
+    openNotesModal({
+      kind: "exercise",
+      blockKey: blkKey,
+      rowIdx,
+      title: item.display_title || item.exercise,
+      subtitle: `${blk.title} · ${dayObj.short_label}`,
+      initialText: prev.notes || "",
+      quickTags: [],
+    });
+  } else if (action === "open-checkin-notes") {
+    const prev = state.logsByKey[checkinLogKey(weekObj.week, dayObj.day_key)] || {};
+    openNotesModal({
+      kind: "checkin",
+      title: `Session Notes — ${dayObj.short_label || dayObj.label}`,
+      subtitle: weekObj.label,
+      initialText: prev.notes || "",
+      quickTags: dayObj.quick_tags || [],
+    });
+  } else if (action === "checkin-status") {
+    const prev = state.logsByKey[checkinLogKey(weekObj.week, dayObj.day_key)] || {};
+    const nextStatus = prev.day_status === target.dataset.status ? "" : target.dataset.status;
+    store.upsertLocalLog(
+      buildCheckinLogRecord({
+        week: weekObj.week,
+        dayKey: dayObj.day_key,
+        dayStatus: nextStatus,
+        metrics: prev.metrics || {},
+        feeling: prev.feeling ?? null,
+        notes: prev.notes || "",
+        visualRow: dayObj.visual_checkin_row,
+        visualTab: weekObj.visual_tab,
+        expressMode: state.expressMode,
+        altMode: state.altMode,
+      }),
+      { immediate: false }
+    );
+  } else if (action === "checkin-metric") {
+    const prev = state.logsByKey[checkinLogKey(weekObj.week, dayObj.day_key)] || {};
+    const mKey = target.dataset.metricKey;
+    const score = Number(target.dataset.score);
+    const nextMetrics = { ...(prev.metrics || {}) };
+    // Tapping an already selected score clears it back to blank (UNKNOWN)
+    if (nextMetrics[mKey] === score) delete nextMetrics[mKey];
+    else nextMetrics[mKey] = score;
+
+    store.upsertLocalLog(
+      buildCheckinLogRecord({
+        week: weekObj.week,
+        dayKey: dayObj.day_key,
+        dayStatus: prev.day_status || "",
+        metrics: nextMetrics,
+        feeling: prev.feeling ?? null,
+        notes: prev.notes || "",
+        visualRow: dayObj.visual_checkin_row,
+        visualTab: weekObj.visual_tab,
+        expressMode: state.expressMode,
+        altMode: state.altMode,
+      }),
+      { immediate: false }
+    );
+  } else if (action === "checkin-feeling") {
+    const prev = state.logsByKey[checkinLogKey(weekObj.week, dayObj.day_key)] || {};
+    const score = Number(target.dataset.score);
+    const nextFeeling = prev.feeling === score ? null : score;
+    store.upsertLocalLog(
+      buildCheckinLogRecord({
+        week: weekObj.week,
+        dayKey: dayObj.day_key,
+        dayStatus: prev.day_status || "",
+        metrics: prev.metrics || {},
+        feeling: nextFeeling,
+        notes: prev.notes || "",
+        visualRow: dayObj.visual_checkin_row,
+        visualTab: weekObj.visual_tab,
+        expressMode: state.expressMode,
+        altMode: state.altMode,
+      }),
+      { immediate: false }
+    );
+  } else if (action === "sync-checkin-now") {
+    const res = await store.flushOutbox();
+    showToast(res.ok ? "Check-in saved & synced!" : "Saved locally — will retry when online");
+  }
+});
+
+// Exercise numeric input changes (debounced localStorage + background sync without re-rendering focused input!)
+el.dayContent.addEventListener("input", (ev) => {
+  const input = ev.target.closest("[data-log-field]");
+  if (!input) return;
+  const ctx = getCurrentContext();
+  if (!ctx) return;
+  const { state, weekObj, dayObj } = ctx;
+  const blkKey = input.dataset.blockKey;
+  const rowIdx = Number(input.dataset.rowIdx);
+  const field = input.dataset.logField;
+  const blk = dayObj.blocks.find((b) => b.block_key === blkKey);
+  const item = blk && blk.items.find((it) => it.row_idx === rowIdx);
+  if (!blk || !item) return;
+
+  const prev = state.logsByKey[exerciseLogKey(weekObj.week, dayObj.day_key, blkKey, rowIdx)] || {};
+  const nextLoad = field === "actual_load" ? input.value : prev.actual_load || "";
+  const nextEffort = field === "actual_effort" ? input.value : prev.actual_effort || "";
+
+  // Temporarily avoid DOM clobber while typing inside input
+  suppressNextRender = true;
+  store.upsertLocalLog(
+    buildExerciseLogRecord({
+      week: weekObj.week,
+      dayKey: dayObj.day_key,
+      blockKey: blkKey,
+      rowIdx,
+      exercise: item.exercise,
+      actualLoad: nextLoad,
+      actualEffort: nextEffort,
+      notes: prev.notes || "",
+      visualRow: item.visual_row,
+      visualNotesRow: item.visual_notes_row,
+      visualTab: weekObj.visual_tab,
+      expressMode: state.expressMode,
+      altMode: state.altMode,
+    }),
+    { immediate: false }
+  );
+  // Still refresh just the sync status pill text
+  const pendingCount = Object.keys(store.getState().outbox || {}).length;
+  el.syncPill.className = "sync-pill sync-pending";
+  el.syncLabel.textContent = `Pending (${pendingCount})`;
+});
+
+// Notes modal events
+el.notesTextarea.addEventListener("input", () => {
+  suppressNextRender = true;
+  persistNotesDraft(false);
+});
+
+el.notesQuickTags.addEventListener("click", (ev) => {
+  const btn = ev.target.closest("[data-quick-tag]");
+  if (!btn) return;
+  el.notesTextarea.value = appendQuickTag(el.notesTextarea.value, btn.dataset.quickTag);
+  suppressNextRender = true;
+  persistNotesDraft(false);
+  el.notesTextarea.focus();
+});
+
+el.notesSaveBtn.addEventListener("click", () => {
+  persistNotesDraft(true);
+  closeNotesModal();
+  render(store.getState());
+  showToast("Notes saved");
+});
+
+el.notesCancelBtn.addEventListener("click", () => {
+  persistNotesDraft(false);
+  closeNotesModal();
+  render(store.getState());
+});
+
+if (window.visualViewport) {
+  window.visualViewport.addEventListener("resize", syncNotesViewportHeight);
+}
+
+// Settings modal events
+el.btnSettings.addEventListener("click", () => {
+  el.settingsFeedback.classList.add("hidden");
+  renderSettingsMeta(store.getState());
+  el.settingsModal.classList.remove("hidden");
+});
+
+el.settingsCloseBtn.addEventListener("click", () => el.settingsModal.classList.add("hidden"));
+el.settingsModal.addEventListener("click", (ev) => {
+  if (ev.target === el.settingsModal) el.settingsModal.classList.add("hidden");
+});
+
+el.settingsRefreshBtn.addEventListener("click", async () => {
+  el.settingsRefreshBtn.disabled = true;
+  const ok = await store.refresh();
+  el.settingsRefreshBtn.disabled = false;
+  el.settingsFeedback.textContent = ok
+    ? "Plan refreshed and outbox synced."
+    : store.getState().syncError || "Refresh failed — offline cache kept.";
+  el.settingsFeedback.classList.remove("hidden");
+});
+
+el.settingsCopyPairBtn.addEventListener("click", async () => {
+  const url = store.buildQuickPairUrl(window.location.href);
+  if (!url) return;
+  try {
+    await navigator.clipboard.writeText(url);
+    el.settingsFeedback.textContent = "Quick-Pair link copied! Paste it in Safari or Chrome to pair instantly.";
+  } catch {
+    el.settingsFeedback.textContent = url;
+  }
+  el.settingsFeedback.classList.remove("hidden");
+});
+
+el.settingsDisconnectBtn.addEventListener("click", () => {
+  if (!window.confirm("Disconnect this backend and clear local cached plan from this device?")) {
+    return;
+  }
+  store.disconnect();
+  el.settingsModal.classList.add("hidden");
+  renderSetupProviders();
+  showToast("Disconnected");
+});
+
+// Lifecycle: auto-flush outbox on hide/online, re-acquire wake lock if active
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") {
+    store.flushOutbox();
+  } else if (document.visibilityState === "visible") {
+    if (ui.wakeLockEnabled) applyWakeLock(true);
+    if (Object.keys(store.getState().outbox || {}).length > 0) {
+      store.flushOutbox();
+    }
+  }
+});
+
+window.addEventListener("online", () => {
+  store.flushOutbox();
+});
+
+let suppressNextRender = false;
+store.subscribe((nextState) => {
+  if (suppressNextRender) {
+    suppressNextRender = false;
+    return;
+  }
+  render(nextState);
+});
+
+/* ---------------- Bootstrap ---------------- */
+
+async function init() {
+  renderSetupProviders();
+
+  // Handle #pair=<base64url> quick-pair fragment and immediately scrub it from browser history
+  if (window.location.hash && window.location.hash.startsWith("#pair=")) {
+    const parsed = store.parseQuickPairHash(window.location.hash);
+    if (window.history && window.history.replaceState) {
+      window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    }
+    if (parsed) {
+      renderSetupProviders(parsed.providerId, parsed.config);
+      try {
+        await store.connect(parsed.providerId, parsed.config);
+        showToast("Paired via Quick-Pair link!");
+      } catch (err) {
+        el.setupError.textContent = err && err.message ? err.message : String(err);
+        el.setupError.classList.remove("hidden");
+      }
+    }
+  }
+
+  render(store.getState());
+
+  // Background refresh when already paired (never blocks instant cached render!)
+  const cur = store.getState();
+  if (cur.providerId && cur.providerId !== "local-demo" && navigator.onLine) {
+    store.refresh();
+  }
+
+  // Register Service Worker for offline shell caching
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("./sw.js").catch(() => {});
+  }
+}
+
+init();

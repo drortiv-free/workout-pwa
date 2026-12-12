@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>Workout Coach PWA</title>
+  <meta name="description" content="Offline-first, bring-your-own-backend mobile workout viewer and logger.">
+  <meta name="theme-color" content="#0b1120">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Workout">
+  <link rel="apple-touch-icon" sizes="180x180" href="./icons/icon-180.png">
+  <link rel="manifest" href="./manifest.json">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Setup / Pairing View (shown when unpaired) -->
+    <main id="setup-view" class="setup-screen hidden" aria-label="Backend Setup">
+      <div class="setup-card">
+        <div class="setup-brand">
+          <img src="./icons/icon-180.png" alt="" class="setup-logo" width="56" height="56">
+          <div>
+            <h1>Workout PWA</h1>
+            <p class="muted">Offline-first · Bring Your Own Backend</p>
+          </div>
+        </div>
+
+        <form id="setup-form" class="setup-form" novalidate>
+          <label class="field-label" for="provider-select">Sync Backend</label>
+          <select id="provider-select" class="input-control"></select>
+          <p id="provider-desc" class="field-hint"></p>
+
+          <div id="provider-fields" class="provider-fields"></div>
+
+          <div id="setup-error" class="alert alert-danger hidden" role="alert"></div>
+
+          <button type="submit" id="setup-connect-btn" class="btn btn-primary btn-full">
+            Connect &amp; Sync Plan
+          </button>
+        </form>
+
+        <div class="setup-divider"><span>or preview locally</span></div>
+
+        <button type="button" id="setup-demo-btn" class="btn btn-secondary btn-full">
+          Try Demo Workout (Offline Sample)
+        </button>
+
+        <p class="setup-privacy-note">
+          Zero personal data is stored on this website. Your URL and PIN live strictly in this device's local storage.
+        </p>
+      </div>
+    </main>
+
+    <!-- Main Workout View (shown when paired or in demo) -->
+    <div id="main-view" class="main-shell hidden">
+      <header class="top-bar">
+        <div class="top-bar-row">
+          <div class="brand-block">
+            <h1 id="app-title" class="app-title">Workout</h1>
+            <select id="week-select" class="week-select" aria-label="Select week"></select>
+          </div>
+          <div class="top-actions">
+            <button type="button" id="sync-pill" class="sync-pill sync-synced" title="Tap to sync / refresh">
+              <span class="sync-dot"></span>
+              <span id="sync-label">Synced</span>
+            </button>
+            <button type="button" id="btn-benchmarks" class="icon-btn hidden" aria-label="Benchmarks percentage chart" title="Benchmarks">%</button>
+            <button type="button" id="btn-timer-toggle" class="icon-btn" aria-label="Workout timer" title="Timer">⏱</button>
+            <button type="button" id="btn-settings" class="icon-btn" aria-label="Settings" title="Settings">⚙</button>
+          </div>
+        </div>
+
+        <!-- Sticky Day Switcher Pills -->
+        <nav id="day-pills" class="day-pills" aria-label="Workout days"></nav>
+
+        <!-- Mode & KPI Strip -->
+        <div class="mode-bar">
+          <div id="day-kpi" class="kpi-pill">0/0 Done</div>
+          <div class="mode-toggles">
+            <button type="button" id="toggle-express" class="mode-chip hidden" aria-pressed="false">Express</button>
+            <button type="button" id="toggle-alt" class="mode-chip mode-chip-amber hidden" aria-pressed="false">Alt Swap</button>
+          </div>
+        </div>
+      </header>
+
+      <!-- Collapsible Built-In Timer Drawer -->
+      <section id="timer-drawer" class="timer-drawer hidden" aria-label="Workout timer">
+        <div class="timer-top">
+          <div class="timer-modes" role="tablist">
+            <button type="button" class="timer-mode-btn active" data-timer-mode="rest">Rest</button>
+            <button type="button" class="timer-mode-btn" data-timer-mode="emom">EMOM</button>
+            <button type="button" class="timer-mode-btn" data-timer-mode="amrap">AMRAP</button>
+          </div>
+          <button type="button" id="timer-wakelock" class="chip-sm" aria-pressed="false" title="Keep screen awake">☀ Wake</button>
+        </div>
+
+        <div id="timer-presets" class="timer-presets"></div>
+
+        <div class="timer-readout-wrap">
+          <div id="timer-readout" class="timer-readout">01:30</div>
+          <div id="timer-sub" class="timer-sub">Ready</div>
+        </div>
+
+        <div class="timer-controls">
+          <button type="button" id="timer-start-btn" class="btn btn-primary">Start</button>
+          <button type="button" id="timer-reset-btn" class="btn btn-secondary">Reset</button>
+          <button type="button" id="timer-close-btn" class="btn btn-ghost">Hide</button>
+        </div>
+      </section>
+
+      <!-- Active Day Content -->
+      <main id="day-content" class="day-content" aria-live="polite"></main>
+    </div>
+
+    <!-- Full-Screen Multi-Line Notes Modal -->
+    <div id="notes-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="notes-modal-title">
+      <div class="modal-sheet modal-fullscreen" id="notes-modal-sheet">
+        <div class="modal-header">
+          <div>
+            <h2 id="notes-modal-title">Notes</h2>
+            <p id="notes-modal-sub" class="muted-sm"></p>
+          </div>
+          <button type="button" id="notes-cancel-btn" class="btn btn-ghost btn-sm">Close</button>
+        </div>
+
+        <div id="notes-quick-tags" class="quick-tags hidden"></div>
+
+        <textarea
+          id="notes-textarea"
+          class="notes-textarea"
+          rows="8"
+          placeholder="Write sets, weights, splits, or notes... Press Return for a new line."
+        ></textarea>
+
+        <div class="modal-footer">
+          <span id="notes-autosave-hint" class="muted-sm">Draft auto-saved locally</span>
+          <button type="button" id="notes-save-btn" class="btn btn-primary">Save Notes</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Benchmarks Percentage Drawer Modal -->
+    <div id="benchmarks-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="bench-title">
+      <div class="modal-sheet modal-tall">
+        <div class="modal-header">
+          <div>
+            <h2 id="bench-title">Benchmarks &amp; % Loads</h2>
+            <p class="muted-sm">Live rounded target table</p>
+          </div>
+          <button type="button" id="bench-close-btn" class="btn btn-ghost btn-sm">Done</button>
+        </div>
+        <div id="benchmarks-body" class="modal-scroll-body"></div>
+      </div>
+    </div>
+
+    <!-- Settings & Backend Management Modal -->
+    <div id="settings-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+      <div class="modal-sheet">
+        <div class="modal-header">
+          <div>
+            <h2 id="settings-title">Settings &amp; Sync</h2>
+            <p id="settings-provider-label" class="muted-sm"></p>
+          </div>
+          <button type="button" id="settings-close-btn" class="btn btn-ghost btn-sm">Done</button>
+        </div>
+        <div class="modal-scroll-body settings-body">
+          <div class="settings-status-box">
+            <div><strong>Last Synced:</strong> <span id="settings-last-sync">Never</span></div>
+            <div><strong>Pending Outbox:</strong> <span id="settings-outbox-count">0</span></div>
+          </div>
+
+          <button type="button" id="settings-refresh-btn" class="btn btn-primary btn-full">
+            Refresh Plan &amp; Sync Now
+          </button>
+
+          <button type="button" id="settings-copy-pair-btn" class="btn btn-secondary btn-full">
+            Copy Quick-Pair Link (Chrome ↔ Home Screen)
+          </button>
+
+          <div id="settings-feedback" class="alert alert-info hidden"></div>
+
+          <div class="ios-tip-box">
+            <strong>iPhone Tip:</strong> Tap <em>Share → Add to Home Screen</em> for full-screen gym mode. iOS separates local storage between Chrome and the Home Screen icon — paste the Quick-Pair link to pair both in one tap.
+          </div>
+
+          <button type="button" id="settings-disconnect-btn" class="btn btn-danger btn-full">
+            Disconnect / Switch Backend
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Subtle Toast Banner -->
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  </div>
+
+  <script type="module" src="./src/app.js"></script>
+</body>
+</html>

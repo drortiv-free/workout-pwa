@@ -1,0 +1,369 @@
+{
+  "schema_version": "1.0",
+  "generated_at": "2026-01-01T00:00:00Z",
+  "meta": {
+    "app_title": "Hybrid Strength Demo",
+    "cycle_label": "Starter Block",
+    "active_week": 1,
+    "available_weeks": [1],
+    "unit": "kg",
+    "effort_label": "RPE",
+    "alt_mode": {
+      "enabled": true,
+      "label": "Light / Joint-Friendly",
+      "short_label": "Light Swap",
+      "banner": "Light Swap active: Cap sets at RPE ≤7, drop 10–15%, and follow highlighted swaps."
+    },
+    "checkin_schema": {
+      "statuses": ["done", "partial", "express", "skipped", "swapped"],
+      "metrics": [
+        { "key": "low_back", "label": "Low Back", "min": 0, "max": 10, "kind": "pain", "amber_at": 3, "red_at": 5 },
+        { "key": "shoulders", "label": "Shoulders", "min": 0, "max": 10, "kind": "pain", "amber_at": 3, "red_at": 5 },
+        { "key": "knees", "label": "Knees", "min": 0, "max": 10, "kind": "pain", "amber_at": 3, "red_at": 5 }
+      ],
+      "feeling": { "key": "feeling", "label": "Feeling", "min": 1, "max": 5 },
+      "notes_placeholder": "Session highlights, sleep/energy, splits, or adjustments..."
+    }
+  },
+  "benchmarks": [
+    { "category": "Strength", "movement": "Back Squat", "metric_type": "1RM", "working_max": 120, "all_time_pr": 130, "unit": "kg", "round_step": 2.5, "confidence": "high", "source": "sample", "date": "2026-01-01", "notes": "Sample reference max" },
+    { "category": "Strength", "movement": "Bench Press", "metric_type": "1RM", "working_max": 90, "all_time_pr": 95, "unit": "kg", "round_step": 2.5, "confidence": "high", "source": "sample", "date": "2026-01-01", "notes": "Sample reference max" },
+    { "category": "Weightlifting", "movement": "Clean & Jerk", "metric_type": "1RM", "working_max": 85, "all_time_pr": 90, "unit": "kg", "round_step": 1, "confidence": "medium", "source": "sample", "date": "2026-01-01", "notes": "1 kg rounding demo" }
+  ],
+  "weeks": [
+    {
+      "week": 1,
+      "label": "Week 1",
+      "mesocycle": "Starter Block",
+      "date_range": "Sequential 3-Day Split",
+      "days": [
+        {
+          "day_key": "day_1",
+          "label": "Day 1 — Lower & Conditioning",
+          "short_label": "Day 1",
+          "venue_slot": "60m Full · 40m Express",
+          "weekdays": [],
+          "banner": "DAY 1 — Lower Strength & Aerobic Engine",
+          "cue": "Sequential split example: opens automatically to your next incomplete day.",
+          "express_tip": "Express (40m): Skip Block 4 [OPT] and trim 1 set from Block 2.",
+          "quick_tags": ["Energy: High", "Energy: Low", "Paused Squats", "PR Attempt"],
+          "blocks": [
+            {
+              "block_key": "1",
+              "title": "1. Warm-Up Flow (8m)",
+              "tag": "CORE",
+              "format": "notes_block",
+              "alt_swap": "Extend easy bike to 5m if stiff",
+              "items": [
+                {
+                  "row_idx": 0,
+                  "exercise": "Easy Bike + Mobility",
+                  "display_title": "3m Easy Bike",
+                  "display_lines": ["• 3m Easy Bike", "• World's Greatest Stretch 5/side", "• Glute Bridge 2×10", "• Bodyweight Squat 2×10"],
+                  "tag": "CORE",
+                  "sets": 1,
+                  "reps": "8:00",
+                  "target_load": "BW",
+                  "target_effort": "5",
+                  "rest": "0s",
+                  "alt_swap": "Extend easy bike to 5m if stiff",
+                  "cues": "Smooth nasal breathing",
+                  "wave_group": null,
+                  "wave_is_first": true
+                }
+              ]
+            },
+            {
+              "block_key": "2",
+              "title": "2. Back Squat Wave (18m)",
+              "tag": "CORE",
+              "format": "wave",
+              "alt_swap": "Goblet Squat 4×8 @ RPE 7",
+              "items": [
+                {
+                  "row_idx": 0,
+                  "exercise": "Back Squat",
+                  "display_title": "Back Squat · Rest 2:30",
+                  "display_lines": ["Back Squat · Rest 2:30", "• Controlled 2s descent, strong drive"],
+                  "tag": "CORE",
+                  "sets": 2,
+                  "reps": "5",
+                  "target_load": "85",
+                  "target_effort": "6.5",
+                  "rest": "2:30",
+                  "alt_swap": "Goblet Squat 4×8 @ RPE 7",
+                  "cues": "70% working max",
+                  "wave_group": "w0",
+                  "wave_is_first": true
+                },
+                {
+                  "row_idx": 1,
+                  "exercise": "Back Squat",
+                  "display_title": "Back Squat",
+                  "display_lines": [],
+                  "tag": "CORE",
+                  "sets": 2,
+                  "reps": "5",
+                  "target_load": "90",
+                  "target_effort": "7.5",
+                  "rest": "2:30",
+                  "alt_swap": "",
+                  "cues": "75% working max",
+                  "wave_group": "w0",
+                  "wave_is_first": false
+                }
+              ]
+            },
+            {
+              "block_key": "3",
+              "title": "3. Posterior Chain Superset (14m)",
+              "tag": "CORE",
+              "format": "superset",
+              "alt_swap": "Swap RDL to Glute Bridge 3×12",
+              "items": [
+                {
+                  "row_idx": 0,
+                  "exercise": "A1. Dumbbell RDL",
+                  "display_title": "A1. Dumbbell RDL · Rest 60s",
+                  "display_lines": ["A1. Dumbbell RDL · Rest 60s"],
+                  "tag": "CORE",
+                  "sets": 3,
+                  "reps": "10",
+                  "target_load": "2×20",
+                  "target_effort": "7",
+                  "rest": "60s",
+                  "alt_swap": "Glute Bridge 3×12",
+                  "cues": "3s eccentric, neutral spine",
+                  "wave_group": null,
+                  "wave_is_first": true
+                },
+                {
+                  "row_idx": 1,
+                  "exercise": "A2. Walking Lunge",
+                  "display_title": "A2. Walking Lunge · Rest 75s",
+                  "display_lines": ["A2. Walking Lunge · Rest 75s"],
+                  "tag": "CORE",
+                  "sets": 3,
+                  "reps": "12/leg",
+                  "target_load": "BW",
+                  "target_effort": "7",
+                  "rest": "75s",
+                  "alt_swap": "Split Squat 3×8/leg",
+                  "cues": "Upright torso",
+                  "wave_group": null,
+                  "wave_is_first": true
+                }
+              ]
+            },
+            {
+              "block_key": "4",
+              "title": "4. Conditioning AMRAP (12m)",
+              "tag": "OPT",
+              "format": "amrap",
+              "alt_swap": "10m Easy Zone 2 Bike",
+              "items": [
+                {
+                  "row_idx": 0,
+                  "exercise": "12:00 AMRAP",
+                  "display_title": "12:00 Continuous AMRAP (RPE 7):",
+                  "display_lines": ["12:00 Continuous AMRAP (RPE 7):", "• 12 cal Erg", "• 10 Box Step-Ups", "• 20 Double-Unders (or 40 Singles)"],
+                  "tag": "OPT",
+                  "sets": 1,
+                  "reps": "12:00",
+                  "target_load": "BW/Erg",
+                  "target_effort": "7",
+                  "rest": "0s",
+                  "alt_swap": "10m Easy Zone 2 Bike",
+                  "cues": "Log total rounds + reps in notes",
+                  "wave_group": null,
+                  "wave_is_first": true
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "day_key": "day_2",
+          "label": "Day 2 — Upper Push & Pull",
+          "short_label": "Day 2",
+          "venue_slot": "55m Full · 40m Express",
+          "weekdays": [],
+          "banner": "DAY 2 — Upper Strength & Structural Balance",
+          "cue": "Keep push/pull balance strong and control every eccentric.",
+          "express_tip": "Express (40m): Drop Block 3 [OPT].",
+          "quick_tags": ["Paused Reps", "Tempo Clean"],
+          "blocks": [
+            {
+              "block_key": "1",
+              "title": "1. Press & Pull Superset (20m)",
+              "tag": "CORE",
+              "format": "superset",
+              "alt_swap": "Neutral-Grip DB Floor Press 4×8",
+              "items": [
+                {
+                  "row_idx": 0,
+                  "exercise": "A1. Incline Barbell Bench",
+                  "display_title": "A1. Incline Barbell Bench · Rest 90s",
+                  "display_lines": ["A1. Incline Barbell Bench · Rest 90s"],
+                  "tag": "CORE",
+                  "sets": 4,
+                  "reps": "6",
+                  "target_load": "65",
+                  "target_effort": "7",
+                  "rest": "90s",
+                  "alt_swap": "Neutral-Grip DB Floor Press 4×8",
+                  "cues": "2s down, 1s pause",
+                  "wave_group": null,
+                  "wave_is_first": true
+                },
+                {
+                  "row_idx": 1,
+                  "exercise": "A2. Strict Pull-Up",
+                  "display_title": "A2. Strict Pull-Up · Rest 90s",
+                  "display_lines": ["A2. Strict Pull-Up · Rest 90s"],
+                  "tag": "CORE",
+                  "sets": 4,
+                  "reps": "6–8",
+                  "target_load": "BW",
+                  "target_effort": "7",
+                  "rest": "90s",
+                  "alt_swap": "Ring Row 4×10",
+                  "cues": "Full lockout at bottom",
+                  "wave_group": null,
+                  "wave_is_first": true
+                }
+              ]
+            },
+            {
+              "block_key": "2",
+              "title": "2. Arms & Rear Delts (12m)",
+              "tag": "OPT",
+              "format": "circuit",
+              "alt_swap": "Keep Face Pulls, drop overhead extensions",
+              "items": [
+                {
+                  "row_idx": 0,
+                  "exercise": "B1. Face Pull w/ ER",
+                  "display_title": "B1. Face Pull w/ ER · Rest 30s",
+                  "display_lines": ["B1. Face Pull w/ ER · Rest 30s"],
+                  "tag": "OPT",
+                  "sets": 3,
+                  "reps": "15",
+                  "target_load": "Light",
+                  "target_effort": "7",
+                  "rest": "30s",
+                  "alt_swap": "Keep strict",
+                  "cues": "Pause 1s at peak contraction",
+                  "wave_group": null,
+                  "wave_is_first": true
+                },
+                {
+                  "row_idx": 1,
+                  "exercise": "B2. Hammer Curl",
+                  "display_title": "B2. Hammer Curl · Rest 60s",
+                  "display_lines": ["B2. Hammer Curl · Rest 60s"],
+                  "tag": "OPT",
+                  "sets": 3,
+                  "reps": "12",
+                  "target_load": "Mod",
+                  "target_effort": "7.5",
+                  "rest": "60s",
+                  "alt_swap": "Lighten 15%",
+                  "cues": "No torso swing",
+                  "wave_group": null,
+                  "wave_is_first": true
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "day_key": "day_3",
+          "label": "Day 3 — Full Body EMOM",
+          "short_label": "Day 3",
+          "venue_slot": "45m Full",
+          "weekdays": [],
+          "banner": "DAY 3 — Quality EMOM & Core Durability",
+          "cue": "Smooth technical movement quality across all rounds.",
+          "express_tip": "Express (30m): Run 12:00 EMOM instead of 16:00.",
+          "quick_tags": ["Unbroken", "Scaled Reps"],
+          "blocks": [
+            {
+              "block_key": "1",
+              "title": "1. 16:00 Quality EMOM (16m)",
+              "tag": "CORE",
+              "format": "emom",
+              "alt_swap": "Cap RPE 6.5 and reduce erg cals by 2",
+              "items": [
+                {
+                  "row_idx": 0,
+                  "exercise": "Min 1: SkiErg or Row",
+                  "display_title": "Min 1: 14 cal SkiErg or Row · EMOM",
+                  "display_lines": ["Min 1: 14 cal SkiErg or Row · EMOM"],
+                  "tag": "CORE",
+                  "sets": 4,
+                  "reps": "14 cal",
+                  "target_load": "Erg",
+                  "target_effort": "7",
+                  "rest": "EMOM",
+                  "alt_swap": "12 cal easy",
+                  "cues": "~45s smooth work",
+                  "wave_group": null,
+                  "wave_is_first": true
+                },
+                {
+                  "row_idx": 1,
+                  "exercise": "Min 2: Farmer Carry",
+                  "display_title": "Min 2: 30m Farmer Carry · EMOM",
+                  "display_lines": ["Min 2: 30m Farmer Carry · EMOM"],
+                  "tag": "CORE",
+                  "sets": 4,
+                  "reps": "30m",
+                  "target_load": "2×24",
+                  "target_effort": "7",
+                  "rest": "EMOM",
+                  "alt_swap": "2×16 kg",
+                  "cues": "Tall posture, ribs down",
+                  "wave_group": null,
+                  "wave_is_first": true
+                },
+                {
+                  "row_idx": 2,
+                  "exercise": "Min 3: Ring Rows",
+                  "display_title": "Min 3: 10 Strict Ring Rows · EMOM",
+                  "display_lines": ["Min 3: 10 Strict Ring Rows · EMOM"],
+                  "tag": "CORE",
+                  "sets": 4,
+                  "reps": "10",
+                  "target_load": "BW",
+                  "target_effort": "7",
+                  "rest": "EMOM",
+                  "alt_swap": "8 reps",
+                  "cues": "Pause 1s at chest",
+                  "wave_group": null,
+                  "wave_is_first": true
+                },
+                {
+                  "row_idx": 3,
+                  "exercise": "Min 4: Dead Bug / Plank",
+                  "display_title": "Min 4: 40s Braced Dead Bug · EMOM",
+                  "display_lines": ["Min 4: 40s Braced Dead Bug · EMOM"],
+                  "tag": "CORE",
+                  "sets": 4,
+                  "reps": "40s",
+                  "target_load": "BW",
+                  "target_effort": "6.5",
+                  "rest": "EMOM",
+                  "alt_swap": "Side Plank 20s/side",
+                  "cues": "Low back glued to floor",
+                  "wave_group": null,
+                  "wave_is_first": true
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

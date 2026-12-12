@@ -1,0 +1,9 @@
+# Keep local planning specs, agent skills, and OS/editor files strictly local (never published to public repo)
+openspec/
+.agents/
+*.local.*
+.env
+.env.*
+node_modules/
+.DS_Store
+Thumbs.db
