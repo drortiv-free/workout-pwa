@@ -1214,7 +1214,9 @@ el.notesSaveBtn.addEventListener("click", () => {
 });
 
 el.notesCancelBtn.addEventListener("click", () => {
-  persistNotesDraft(false);
+  if (ui.notesTarget && el.notesTextarea.value !== (ui.notesTarget.initialText || "")) {
+    persistNotesDraft(false);
+  }
   closeNotesModal();
   render(store.getState());
 });
@@ -1232,7 +1234,9 @@ if (el.notesExpandBtn) {
 
 el.notesModal.addEventListener("click", (ev) => {
   if (ev.target === el.notesModal) {
-    persistNotesDraft(false);
+    if (ui.notesTarget && el.notesTextarea.value !== (ui.notesTarget.initialText || "")) {
+      persistNotesDraft(false);
+    }
     closeNotesModal();
     render(store.getState());
   }
