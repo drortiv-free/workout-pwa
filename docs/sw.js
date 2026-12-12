@@ -1,4 +1,4 @@
-const CACHE_NAME = "workout-pwa-shell-v1";
+const CACHE_NAME = "workout-pwa-shell-v2";
 const PRECACHE_ASSETS = [
   "./",
   "./index.html",

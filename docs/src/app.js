@@ -25,11 +25,14 @@ import { createTimerEngine, playToneBurst, TIMER_PRESETS, unlockAudio } from "./
 const store = createStore();
 const timer = createTimerEngine();
 
+const THEME_STORAGE_KEY = "workout_pwa_theme_v1";
+
 // Ephemeral UI state (modal focus, expanded swaps, wake lock)
 const ui = {
   expandedSwaps: new Set(),
   showHiddenOptBlocks: false,
   notesTarget: null, // { kind: "exercise"|"checkin", ... }
+  notesExpanded: false,
   timerInterval: null,
   lastTimerRound: null,
   lastTimerFinished: false,
@@ -56,6 +59,7 @@ const el = {
   syncLabel: document.getElementById("sync-label"),
   btnBenchmarks: document.getElementById("btn-benchmarks"),
   btnTimerToggle: document.getElementById("btn-timer-toggle"),
+  btnThemeToggle: document.getElementById("btn-theme-toggle"),
   btnSettings: document.getElementById("btn-settings"),
   dayPills: document.getElementById("day-pills"),
   dayKpi: document.getElementById("day-kpi"),
@@ -78,6 +82,7 @@ const el = {
   notesSub: document.getElementById("notes-modal-sub"),
   notesQuickTags: document.getElementById("notes-quick-tags"),
   notesTextarea: document.getElementById("notes-textarea"),
+  notesExpandBtn: document.getElementById("notes-expand-btn"),
   notesSaveBtn: document.getElementById("notes-save-btn"),
   notesCancelBtn: document.getElementById("notes-cancel-btn"),
 
@@ -112,6 +117,38 @@ function showToast(msg, durationMs = 2400) {
   el.toast.classList.remove("hidden");
   clearTimeout(ui.toastTimer);
   ui.toastTimer = setTimeout(() => el.toast.classList.add("hidden"), durationMs);
+}
+
+/* ---------------- Theme (Dark / Light) ---------------- */
+
+function getSavedTheme() {
+  try {
+    return localStorage.getItem(THEME_STORAGE_KEY) === "light" ? "light" : "dark";
+  } catch {
+    return "dark";
+  }
+}
+
+function applyTheme(theme) {
+  const mode = theme === "light" ? "light" : "dark";
+  document.documentElement.dataset.theme = mode;
+  try {
+    localStorage.setItem(THEME_STORAGE_KEY, mode);
+  } catch {
+    // ignore
+  }
+  const metaTheme = document.querySelector('meta[name="theme-color"]');
+  if (metaTheme) {
+    metaTheme.setAttribute("content", mode === "light" ? "#f1f5f9" : "#0b1120");
+  }
+  if (el.btnThemeToggle) {
+    // Sun icon in dark mode (tap to switch to light); Moon icon in light mode (tap to switch to dark)
+    el.btnThemeToggle.textContent = mode === "light" ? "☾" : "☀";
+    el.btnThemeToggle.setAttribute(
+      "aria-label",
+      mode === "light" ? "Switch to dark theme" : "Switch to light theme"
+    );
+  }
 }
 
 /* ---------------- Setup / Pairing ---------------- */
@@ -611,10 +648,16 @@ function renderCheckinCard(weekObj, dayObj, meta, logsByKey) {
   `;
 }
 
-/* ---------------- Notes Modal (Full-Screen Multi-Line + VisualViewport) ---------------- */
+/* ---------------- Notes Modal (Half-Screen + Synchronous iOS Keyboard + VisualViewport) ---------------- */
 
 function openNotesModal(target) {
   ui.notesTarget = target;
+  ui.notesExpanded = false;
+  el.notesSheet.classList.remove("is-expanded");
+  if (el.notesExpandBtn) {
+    el.notesExpandBtn.setAttribute("aria-pressed", "false");
+    el.notesExpandBtn.textContent = "⤢";
+  }
   el.notesTitle.textContent = target.title;
   el.notesSub.textContent = target.subtitle || "";
   el.notesTextarea.value = target.initialText || "";
@@ -632,13 +675,26 @@ function openNotesModal(target) {
 
   el.notesModal.classList.remove("hidden");
   syncNotesViewportHeight();
-  setTimeout(() => el.notesTextarea.focus(), 50);
+
+  // MUST call focus() synchronously inside the tap gesture so iOS Safari/Chrome opens the keyboard immediately
+  el.notesTextarea.focus({ preventScroll: true });
+  const endPos = el.notesTextarea.value.length;
+  try {
+    el.notesTextarea.setSelectionRange(endPos, endPos);
+  } catch {
+    // ignore on unsupported inputs
+  }
 }
 
 function closeNotesModal() {
   ui.notesTarget = null;
+  ui.notesExpanded = false;
+  el.notesTextarea.blur();
   el.notesModal.classList.add("hidden");
+  el.notesModal.style.height = "";
+  el.notesModal.style.top = "";
   el.notesSheet.style.height = "";
+  el.notesSheet.classList.remove("is-expanded");
 }
 
 function persistNotesDraft(immediate = false) {
@@ -697,7 +753,19 @@ function persistNotesDraft(immediate = false) {
 function syncNotesViewportHeight() {
   if (el.notesModal.classList.contains("hidden")) return;
   if (window.visualViewport) {
-    el.notesSheet.style.height = `${Math.floor(window.visualViewport.height * 0.96)}px`;
+    const vv = window.visualViewport;
+    const keyboardOpen = vv.height < window.innerHeight * 0.8;
+    // Anchor modal backdrop directly to the visible viewport above the iOS keyboard
+    el.notesModal.style.top = `${Math.max(0, Math.round(vv.offsetTop))}px`;
+    el.notesModal.style.height = `${Math.round(vv.height)}px`;
+    if (ui.notesExpanded) {
+      el.notesSheet.style.height = `${Math.floor(vv.height * 0.94)}px`;
+    } else if (keyboardOpen) {
+      // Half-screen feel: fill visible area cleanly above the keyboard (~45-50% of physical screen)
+      el.notesSheet.style.height = `${Math.min(Math.floor(vv.height * 0.92), Math.floor(window.innerHeight * 0.52))}px`;
+    } else {
+      el.notesSheet.style.height = `${Math.floor(vv.height * 0.52)}px`;
+    }
   }
 }
 
@@ -859,6 +927,13 @@ el.benchCloseBtn.addEventListener("click", () => el.benchmarksModal.classList.ad
 el.benchmarksModal.addEventListener("click", (ev) => {
   if (ev.target === el.benchmarksModal) el.benchmarksModal.classList.add("hidden");
 });
+
+if (el.btnThemeToggle) {
+  el.btnThemeToggle.addEventListener("click", () => {
+    const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+    applyTheme(next);
+  });
+}
 
 el.btnTimerToggle.addEventListener("click", () => {
   const opening = el.timerDrawer.classList.toggle("hidden");
@@ -1144,8 +1219,28 @@ el.notesCancelBtn.addEventListener("click", () => {
   render(store.getState());
 });
 
+if (el.notesExpandBtn) {
+  el.notesExpandBtn.addEventListener("click", () => {
+    ui.notesExpanded = !ui.notesExpanded;
+    el.notesSheet.classList.toggle("is-expanded", ui.notesExpanded);
+    el.notesExpandBtn.setAttribute("aria-pressed", String(ui.notesExpanded));
+    el.notesExpandBtn.textContent = ui.notesExpanded ? "⤡" : "⤢";
+    syncNotesViewportHeight();
+    el.notesTextarea.focus({ preventScroll: true });
+  });
+}
+
+el.notesModal.addEventListener("click", (ev) => {
+  if (ev.target === el.notesModal) {
+    persistNotesDraft(false);
+    closeNotesModal();
+    render(store.getState());
+  }
+});
+
 if (window.visualViewport) {
   window.visualViewport.addEventListener("resize", syncNotesViewportHeight);
+  window.visualViewport.addEventListener("scroll", syncNotesViewportHeight);
 }
 
 // Settings modal events
@@ -1220,6 +1315,7 @@ store.subscribe((nextState) => {
 /* ---------------- Bootstrap ---------------- */
 
 async function init() {
+  applyTheme(getSavedTheme());
   renderSetupProviders();
 
   // Handle #pair=<base64url> quick-pair fragment and immediately scrub it from browser history

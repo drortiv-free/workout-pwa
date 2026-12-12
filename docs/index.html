@@ -67,6 +67,7 @@
             </button>
             <button type="button" id="btn-benchmarks" class="icon-btn hidden" aria-label="Benchmarks percentage chart" title="Benchmarks">%</button>
             <button type="button" id="btn-timer-toggle" class="icon-btn" aria-label="Workout timer" title="Timer">⏱</button>
+            <button type="button" id="btn-theme-toggle" class="icon-btn" aria-label="Toggle light or dark theme" title="Light / Dark theme">☀</button>
             <button type="button" id="btn-settings" class="icon-btn" aria-label="Settings" title="Settings">⚙</button>
           </div>
         </div>
@@ -113,15 +114,18 @@
       <main id="day-content" class="day-content" aria-live="polite"></main>
     </div>
 
-    <!-- Full-Screen Multi-Line Notes Modal -->
+    <!-- Half-Screen Multi-Line Notes Modal -->
     <div id="notes-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="notes-modal-title">
-      <div class="modal-sheet modal-fullscreen" id="notes-modal-sheet">
+      <div class="modal-sheet modal-halfscreen" id="notes-modal-sheet">
         <div class="modal-header">
           <div>
             <h2 id="notes-modal-title">Notes</h2>
             <p id="notes-modal-sub" class="muted-sm"></p>
           </div>
-          <button type="button" id="notes-cancel-btn" class="btn btn-ghost btn-sm">Close</button>
+          <div class="modal-header-actions">
+            <button type="button" id="notes-expand-btn" class="btn btn-ghost btn-sm" aria-pressed="false" title="Toggle full height">⤢</button>
+            <button type="button" id="notes-cancel-btn" class="btn btn-ghost btn-sm">Close</button>
+          </div>
         </div>
 
         <div id="notes-quick-tags" class="quick-tags hidden"></div>
@@ -129,7 +133,7 @@
         <textarea
           id="notes-textarea"
           class="notes-textarea"
-          rows="8"
+          rows="5"
           placeholder="Write sets, weights, splits, or notes... Press Return for a new line."
         ></textarea>
 
