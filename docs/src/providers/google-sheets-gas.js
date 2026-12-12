@@ -76,6 +76,7 @@ export const googleSheetsGasProvider = {
     return {
       bundle: normalizePlanBundle(data.bundle),
       logs: Array.isArray(data.logs) ? data.logs : [],
+      hrSessions: Array.isArray(data.hrSessions) ? data.hrSessions : [],
       serverTime: String(data.serverTime || new Date().toISOString()),
     };
   },
@@ -90,6 +91,29 @@ export const googleSheetsGasProvider = {
         pin: config.pin.trim(),
         action: "push",
         records: Array.isArray(records) ? records : [],
+      },
+      fetchImpl
+    );
+
+    return {
+      ok: true,
+      synced: Number(data.synced || 0),
+      skippedStale: Number(data.skipped_stale || 0),
+      warnings: Array.isArray(data.warnings) ? data.warnings : [],
+      serverTime: String(data.serverTime || new Date().toISOString()),
+    };
+  },
+
+  async pushHr(config, sessions, fetchImpl = globalThis.fetch) {
+    const check = this.validateConfig(config);
+    if (!check.ok) throw new Error(check.error);
+
+    const data = await postGas_(
+      config.scriptUrl.trim(),
+      {
+        pin: config.pin.trim(),
+        action: "push_hr",
+        sessions: Array.isArray(sessions) ? sessions : [],
       },
       fetchImpl
     );

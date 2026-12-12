@@ -14,6 +14,7 @@ export const DEFAULT_META = Object.freeze({
   unit: "kg",
   effort_label: "RPE",
   alt_mode: null,
+  hr_zones: null,
   checkin_schema: {
     statuses: ["done", "partial", "express", "skipped", "swapped"],
     metrics: [],
@@ -76,6 +77,10 @@ export function normalizePlanBundle(raw) {
       unit: String(rawMeta.unit || DEFAULT_META.unit),
       effort_label: String(rawMeta.effort_label || DEFAULT_META.effort_label),
       alt_mode: rawMeta.alt_mode && rawMeta.alt_mode.enabled ? { ...rawMeta.alt_mode } : null,
+      hr_zones:
+        rawMeta.hr_zones && typeof rawMeta.hr_zones === "object"
+          ? { ...rawMeta.hr_zones }
+          : null,
       checkin_schema: {
         statuses:
           Array.isArray(rawCheckin.statuses) && rawCheckin.statuses.length
@@ -92,10 +97,15 @@ export function normalizePlanBundle(raw) {
 }
 
 /**
- * Encode { providerId, config } into a compact #pair=<base64url> fragment.
+ * Encode { providerId, config, hrProviderId?, hrConfig? } into a compact #pair=<base64url> fragment.
  */
-export function encodePairFragment(providerId, config) {
-  const json = JSON.stringify({ providerId, config });
+export function encodePairFragment(providerId, config, hrBundle = null) {
+  const payload = { providerId, config };
+  if (hrBundle && typeof hrBundle === "object" && hrBundle.hrProviderId && hrBundle.hrConfig) {
+    payload.hrProviderId = String(hrBundle.hrProviderId);
+    payload.hrConfig = hrBundle.hrConfig;
+  }
+  const json = JSON.stringify(payload);
   const bytes = new TextEncoder().encode(json);
   let bin = "";
   for (const b of bytes) bin += String.fromCharCode(b);
@@ -104,7 +114,7 @@ export function encodePairFragment(providerId, config) {
 }
 
 /**
- * Decode a #pair=<base64url> hash string back into { providerId, config } or null.
+ * Decode a #pair=<base64url> hash string back into { providerId, config, hrProviderId?, hrConfig? } or null.
  */
 export function decodePairFragment(hashStr) {
   const s = String(hashStr || "").trim();
@@ -119,7 +129,12 @@ export function decodePairFragment(hashStr) {
     if (!parsed || typeof parsed.providerId !== "string" || !parsed.config || typeof parsed.config !== "object") {
       return null;
     }
-    return { providerId: parsed.providerId, config: parsed.config };
+    const out = { providerId: parsed.providerId, config: parsed.config };
+    if (typeof parsed.hrProviderId === "string" && parsed.hrConfig && typeof parsed.hrConfig === "object") {
+      out.hrProviderId = parsed.hrProviderId;
+      out.hrConfig = parsed.hrConfig;
+    }
+    return out;
   } catch {
     return null;
   }

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 
-import { createStore, mergeRemoteLogs, STORAGE_KEY } from "../docs/src/store.js";
+import { createStore, inferWorkoutDayMatch, mergeRemoteHrSessions, mergeRemoteLogs, STORAGE_KEY } from "../docs/src/store.js";
 
 function makeMemoryStorage() {
   const map = new Map();
@@ -109,4 +109,142 @@ test("store persists drafts immediately to localStorage, queues offline writes, 
   reopened.disconnect();
   assert.equal(storage.getItem(STORAGE_KEY), null);
   assert.equal(reopened.getState().bundle, null);
+});
+
+test("store merges HR sessions, preserves manual links & user_confirmed segments, flushes hrOutbox, and includes HR config in quick-pair URL", async () => {
+  const storage = makeMemoryStorage();
+  const pushedHrBatches = [];
+
+  const bundleWithDates = {
+    ...SAMPLE_BUNDLE,
+    meta: { ...SAMPLE_BUNDLE.meta, hr_zones: { hr_max: 176 } },
+    weeks: [
+      {
+        week: 2,
+        label: "Week 2",
+        date_range: "2026-12-06 to 2026-12-12",
+        days: [
+          {
+            day_key: "thursday",
+            label: "Thursday",
+            short_label: "THU",
+            weekdays: [4],
+            blocks: [{ block_key: "5", title: "5. FBB Aerobic EMOM (16m)", format: "emom", items: [] }],
+          },
+          {
+            day_key: "wed",
+            label: "Wed AM / Tue PM",
+            short_label: "WED/TUE",
+            weekdays: [2, 3],
+            blocks: [],
+          },
+        ],
+      },
+    ],
+  };
+
+  const mockFetch = async (_url, opts) => {
+    const body = JSON.parse(opts.body);
+    if (body.action === "pull") {
+      return {
+        text: async () =>
+          JSON.stringify({
+            ok: true,
+            bundle: bundleWithDates,
+            logs: [],
+            hrSessions: [],
+            serverTime: "2026-12-12T12:00:00Z",
+          }),
+      };
+    }
+    if (body.action === "push_hr") {
+      pushedHrBatches.push(body.sessions);
+      return {
+        text: async () =>
+          JSON.stringify({ ok: true, synced: body.sessions.length, warnings: [], serverTime: "2026-12-12T12:05:00Z" }),
+      };
+    }
+    throw new Error("Unexpected action " + body.action);
+  };
+
+  const store = createStore({ storage, fetchImpl: mockFetch, debounceMs: 0 });
+  await store.connect("google-sheets-gas", {
+    scriptUrl: "https://script.google.com/macros/s/test/exec",
+    pin: "4829",
+  });
+
+  store.setHrConfig("google-health-v4", {
+    clientId: "example-123.apps.googleusercontent.com",
+    lookbackDays: 14,
+  });
+
+  // Quick-pair URL includes HR config cleanly
+  const pairUrl = store.buildQuickPairUrl("https://example.github.io/pwa/");
+  const parsedPair = store.parseQuickPairHash(pairUrl.slice(pairUrl.indexOf("#")));
+  assert.equal(parsedPair.hrProviderId, "google-health-v4");
+  assert.equal(parsedPair.hrConfig.clientId, "example-123.apps.googleusercontent.com");
+
+  // Auto-match Thursday Dec 10 (weekday 4 inside 2026-12-06..2026-12-12)
+  const match = inferWorkoutDayMatch({ date_iso: "2026-12-10", end_iso: "2026-12-10T14:53:00Z" }, bundleWithDates, {});
+  assert.deepEqual(match, { week: 2, dayKey: "thursday" });
+
+  store.upsertLocalHrSessions(
+    [
+      {
+        hr_workout_id: "gh:thu10",
+        source: "google-health-v4",
+        activity_type: "WORKOUT",
+        display_name: "Workout",
+        date_iso: "2026-12-10",
+        start_iso: "2026-12-10T13:35:00Z",
+        end_iso: "2026-12-10T14:53:00Z",
+        duration_sec: 4680,
+        avg_hr: 115,
+        max_hr: 144,
+        sample_step_sec: 15,
+        hr_samples: Array(240).fill(110),
+        zones_sec: { z1: 600, z2: 2400, z3: 600, z4: 0, z5: 0 },
+        segments: [],
+      },
+    ],
+    { immediate: false }
+  );
+
+  assert.equal(store.getHrSessionForDay(2, "thursday").hr_workout_id, "gh:thu10");
+  assert.equal(Object.keys(store.getState().hrOutbox).length, 1);
+
+  // Merge remote HR never clobbers pending hrOutbox item
+  const merged = mergeRemoteHrSessions(store.getState().hrSessionsById, store.getState().hrOutbox, [
+    { hr_workout_id: "gh:thu10", updated_at: "2026-12-12T23:59:59Z", avg_hr: 99 },
+  ]);
+  assert.equal(merged["gh:thu10"].avg_hr, 115);
+
+  // Manual reassign to Wed/Tue + manual confirmed segment survives re-fetch
+  store.matchHrSessionToDay("gh:thu10", 2, "wed");
+  store.updateHrSessionSegments("gh:thu10", [
+    { kind: "metcon", start_offset_sec: 1200, end_offset_sec: 2100, user_confirmed: true },
+  ]);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(pushedHrBatches.length >= 1);
+
+  store.upsertLocalHrSessions(
+    [
+      {
+        hr_workout_id: "gh:thu10",
+        source: "google-health-v4",
+        activity_type: "WORKOUT",
+        date_iso: "2026-12-10",
+        linked_week: null,
+        linked_day_key: "",
+        link_status: "unlinked",
+        hr_samples: Array(240).fill(112),
+        segments: [],
+      },
+    ],
+    { immediate: false }
+  );
+  const kept = store.getState().hrSessionsById["gh:thu10"];
+  assert.equal(kept.link_status, "manual");
+  assert.equal(kept.linked_day_key, "wed");
+  assert.equal(kept.segments[0].user_confirmed, true);
 });

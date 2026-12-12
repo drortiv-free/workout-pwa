@@ -101,3 +101,49 @@ test("custom third-party SyncProvider can be registered without modifying core a
   assert.ok(listProviders().some((p) => p.id === "custom-rest-test"));
   assertValidProvider(localDemoProvider);
 });
+
+test("pair fragment supports optional hrProviderId + hrConfig while preserving backward compatibility", () => {
+  const fragWithHr = encodePairFragment(
+    "google-sheets-gas",
+    { scriptUrl: "https://script.google.com/macros/s/demo/exec", pin: "7788" },
+    { hrProviderId: "google-health-v4", hrConfig: { clientId: "sample-id.apps.googleusercontent.com", lookbackDays: 14 } }
+  );
+  const decoded = decodePairFragment(fragWithHr);
+  assert.equal(decoded.providerId, "google-sheets-gas");
+  assert.equal(decoded.hrProviderId, "google-health-v4");
+  assert.equal(decoded.hrConfig.clientId, "sample-id.apps.googleusercontent.com");
+
+  const normWithZones = normalizePlanBundle({
+    schema_version: "1.0",
+    meta: { app_title: "Zones", hr_zones: { hr_max: 176, hr_rest: 52 } },
+    weeks: [],
+  });
+  assert.deepEqual(normWithZones.meta.hr_zones, { hr_max: 176, hr_rest: 52 });
+});
+
+test("local-demo provider supplies a synthetic HR session with auto-detected Metcon segment", async () => {
+  const raw = JSON.parse(fs.readFileSync(path.resolve("templates/starter-plan.json"), "utf8"));
+  const res = await localDemoProvider.pull({ inlineBundle: raw });
+  assert.ok(Array.isArray(res.hrSessions) && res.hrSessions.length === 1);
+  assert.equal(res.hrSessions[0].linked_day_key, "day_1");
+  assert.ok(res.hrSessions[0].hr_samples.length === 240);
+  assert.ok(res.hrSessions[0].segments.some((s) => s.kind === "metcon"));
+});
+
+test("google-sheets-gas pushHr sends action push_hr with sessions", async () => {
+  let bodySent = null;
+  const mockFetch = async (_url, opts) => {
+    bodySent = JSON.parse(opts.body);
+    return {
+      text: async () => JSON.stringify({ ok: true, synced: 1, skipped_stale: 0, warnings: [], serverTime: "2026-12-12T12:00:00Z" }),
+    };
+  };
+  const res = await googleSheetsGasProvider.pushHr(
+    { scriptUrl: "https://script.google.com/macros/s/test/exec", pin: "4829" },
+    [{ hr_workout_id: "gh:1", avg_hr: 120 }],
+    mockFetch
+  );
+  assert.equal(bodySent.action, "push_hr");
+  assert.equal(bodySent.sessions.length, 1);
+  assert.equal(res.synced, 1);
+});

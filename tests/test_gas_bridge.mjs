@@ -374,3 +374,114 @@ test("BYOS sheet without visual Week N tab still pushes cleanly without errors",
   assert.equal(pushed.synced, 1);
   assert.equal(pushed.warnings.length, 0);
 });
+
+test("pull returns empty hrSessions when AppHeartRate tab is absent, and push_hr auto-creates hidden AppHeartRate with conflict protection", () => {
+  const { sandbox, sheetMap, getLocks } = createMockGasEnv({
+    pin: "4829",
+    sheets: {
+      AppPlan: [
+        ["key", "updated_at", "json_chunk"],
+        ["meta", "2026-12-12T10:00:00Z", JSON.stringify({ schema_version: "1.0", app_title: "HR Test" })],
+      ],
+    },
+  });
+
+  // Before AppHeartRate exists -> pull returns hrSessions: [] cleanly
+  const initialPull = postJson(sandbox, { pin: "4829", action: "pull" });
+  assert.equal(initialPull.ok, true);
+  assert.deepEqual(initialPull.hrSessions, []);
+
+  // Unauthorized push_hr rejected
+  const badPush = postJson(sandbox, { pin: "0000", action: "push_hr", sessions: [{ hr_workout_id: "gh:1" }] });
+  assert.equal(badPush.ok, false);
+  assert.equal(badPush.error, "unauthorized");
+
+  // Push HR session with manual link + user_confirmed segment
+  const p1 = postJson(sandbox, {
+    pin: "4829",
+    action: "push_hr",
+    sessions: [
+      {
+        hr_workout_id: "gh:9051",
+        updated_at: "2026-12-12T12:00:00Z",
+        source: "google-health-v4",
+        activity_type: "WORKOUT",
+        display_name: "Workout",
+        date_iso: "2026-12-10",
+        start_iso: "2026-12-10T13:35:00Z",
+        end_iso: "2026-12-10T14:53:00Z",
+        utc_offset_sec: 7200,
+        duration_sec: 4680,
+        linked_week: 2,
+        linked_day_key: "thursday",
+        link_status: "manual",
+        avg_hr: 115,
+        max_hr: 144,
+        min_hr: 80,
+        active_kcal: 412,
+        hr_recovery_1m: 24,
+        sample_step_sec: 15,
+        zones_sec: { z1: 600, z2: 2400, z3: 1500, z4: 180, z5: 0 },
+        segments: [
+          {
+            kind: "metcon",
+            start_offset_sec: 2700,
+            end_offset_sec: 3600,
+            duration_sec: 900,
+            avg_hr: 131,
+            max_hr: 144,
+            user_confirmed: true,
+          },
+        ],
+        hr_samples: [100, 115, 131, 144],
+      },
+    ],
+  });
+
+  assert.equal(p1.ok, true);
+  assert.equal(p1.synced, 1);
+  assert.equal(sheetMap.get("AppHeartRate")._hidden, true);
+  assert.equal(sheetMap.get("AppHeartRate")._grid.length, 2);
+  assert.deepEqual(getLocks(), { lockCount: 1, releaseCount: 1 });
+
+  // Stale timestamp skipped
+  const stale = postJson(sandbox, {
+    pin: "4829",
+    action: "push_hr",
+    sessions: [{ hr_workout_id: "gh:9051", updated_at: "2026-12-12T11:00:00Z", avg_hr: 99 }],
+  });
+  assert.equal(stale.skipped_stale, 1);
+  assert.equal(stale.synced, 0);
+
+  // Newer non-manual auto-sync updates metrics in place WITHOUT overwriting manual link or user_confirmed segment!
+  const autoResync = postJson(sandbox, {
+    pin: "4829",
+    action: "push_hr",
+    sessions: [
+      {
+        hr_workout_id: "gh:9051",
+        updated_at: "2026-12-12T12:30:00Z",
+        linked_week: null,
+        linked_day_key: "",
+        link_status: "unlinked",
+        avg_hr: 116,
+        segments: [{ kind: "metcon", start_offset_sec: 2600, end_offset_sec: 3500, user_confirmed: false }],
+        hr_samples: [100, 116, 131, 144],
+      },
+    ],
+  });
+  assert.equal(autoResync.synced, 1);
+  assert.equal(sheetMap.get("AppHeartRate")._grid.length, 2); // Upserted, no duplicate!
+
+  const afterPull = postJson(sandbox, { pin: "4829", action: "pull" });
+  assert.equal(afterPull.hrSessions.length, 1);
+  const s = afterPull.hrSessions[0];
+  assert.equal(s.hr_workout_id, "gh:9051");
+  assert.equal(s.avg_hr, 116);
+  assert.equal(s.link_status, "manual");
+  assert.equal(s.linked_week, 2);
+  assert.equal(s.linked_day_key, "thursday");
+  assert.equal(s.segments[0].user_confirmed, true);
+  assert.equal(s.segments[0].start_offset_sec, 2700);
+  assert.deepEqual(s.hr_samples, [100, 116, 131, 144]);
+});

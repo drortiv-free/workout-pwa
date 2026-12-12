@@ -21,7 +21,33 @@
 
 const APP_PLAN_TAB = "AppPlan";
 const APP_LOGS_TAB = "AppLogs";
+const APP_HR_TAB = "AppHeartRate";
 const APP_PLAN_CHUNK_LIMIT = 40000;
+
+const APP_HR_HEADERS = [
+  "hr_workout_id",
+  "updated_at",
+  "source",
+  "activity_type",
+  "display_name",
+  "date_iso",
+  "start_iso",
+  "end_iso",
+  "utc_offset_sec",
+  "duration_sec",
+  "linked_week",
+  "linked_day_key",
+  "link_status",
+  "avg_hr",
+  "max_hr",
+  "min_hr",
+  "active_kcal",
+  "hr_recovery_1m",
+  "sample_step_sec",
+  "zones_json",
+  "segments_json",
+  "samples_json",
+];
 
 const APP_LOGS_HEADERS = [
   "log_key",
@@ -89,6 +115,7 @@ function initStarterSheets(planBundleJson) {
   }
 
   ensureAppLogsSheet_(ss);
+  ensureAppHeartRateSheet_(ss);
   return { ok: true, planEntries: rows.length - 1 };
 }
 
@@ -100,7 +127,7 @@ function doGet() {
   return jsonResponse_({
     ok: true,
     service: "workout-pwa-gas-bridge",
-    version: "1.0",
+    version: "1.1",
     configured: configured,
     serverTime: new Date().toISOString(),
   });
@@ -136,6 +163,9 @@ function doPost(e) {
     if (action === "push") {
       return jsonResponse_(handlePush_(payload));
     }
+    if (action === "push_hr") {
+      return jsonResponse_(handlePushHr_(payload));
+    }
 
     return jsonResponse_({ ok: false, error: "unknown_action" });
   } catch (err) {
@@ -151,10 +181,12 @@ function handlePull_() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const bundle = readAppPlan_(ss);
   const logs = readAppLogs_(ss, bundle.meta);
+  const hrSessions = readAppHeartRate_(ss);
   return {
     ok: true,
     bundle: bundle,
     logs: logs,
+    hrSessions: hrSessions,
     serverTime: new Date().toISOString(),
   };
 }
@@ -505,6 +537,243 @@ function ensureAppLogsSheet_(ss) {
     }
   }
   return sheet;
+}
+
+function ensureAppHeartRateSheet_(ss) {
+  let sheet = ss.getSheetByName(APP_HR_TAB);
+  if (!sheet) {
+    sheet = ss.insertSheet(APP_HR_TAB);
+    if (typeof sheet.hideSheet === "function") {
+      sheet.hideSheet();
+    }
+  }
+  if (sheet.getLastRow() === 0) {
+    sheet.getRange(1, 1, 1, APP_HR_HEADERS.length).setValues([APP_HR_HEADERS]);
+    if (typeof sheet.setFrozenRows === "function") {
+      sheet.setFrozenRows(1);
+    }
+  }
+  return sheet;
+}
+
+function handlePushHr_(payload) {
+  const sessions = Array.isArray(payload && payload.sessions) ? payload.sessions : [];
+  if (!sessions.length) {
+    return {
+      ok: true,
+      synced: 0,
+      skipped_stale: 0,
+      warnings: [],
+      serverTime: new Date().toISOString(),
+    };
+  }
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const hrSheet = ensureAppHeartRateSheet_(ss);
+
+    const lastRow = hrSheet.getLastRow();
+    const existingById = {};
+    if (lastRow >= 2) {
+      const rows = hrSheet.getRange(2, 1, lastRow - 1, APP_HR_HEADERS.length).getValues();
+      for (let i = 0; i < rows.length; i++) {
+        const id = String(rows[i][0] || "").trim();
+        if (!id) continue;
+        existingById[id] = {
+          rowNum: i + 2,
+          updated_at: String(rows[i][1] || "").trim(),
+          linked_week: rows[i][10] !== "" && rows[i][10] !== null ? Number(rows[i][10]) : null,
+          linked_day_key: String(rows[i][11] || "").trim(),
+          link_status: String(rows[i][12] || "").trim(),
+          segments: safeParseJsonArray_(rows[i][20]),
+        };
+      }
+    }
+
+    let synced = 0;
+    let skippedStale = 0;
+    const warnings = [];
+    const appendBatch = [];
+
+    for (let s = 0; s < sessions.length; s++) {
+      const raw = sessions[s];
+      if (!raw || !raw.hr_workout_id) {
+        warnings.push("Skipped HR session missing hr_workout_id at index " + s);
+        continue;
+      }
+
+      const id = String(raw.hr_workout_id).trim();
+      const incomingTs = String(raw.updated_at || new Date().toISOString()).trim();
+      const prev = existingById[id];
+
+      if (prev && prev.updated_at && incomingTs < prev.updated_at) {
+        skippedStale += 1;
+        continue;
+      }
+
+      // Preserve existing manual day link and user_confirmed segments against non-manual auto re-syncs
+      const merged = Object.assign({}, raw);
+      if (prev) {
+        const incomingLinkStatus = String(merged.link_status || "unlinked").trim().toLowerCase();
+        if (prev.link_status === "manual" && incomingLinkStatus !== "manual") {
+          merged.linked_week = prev.linked_week;
+          merged.linked_day_key = prev.linked_day_key;
+          merged.link_status = "manual";
+        }
+        const prevConfirmed = prev.segments.filter(function (seg) {
+          return seg && seg.user_confirmed === true;
+        });
+        const incomingSegs = Array.isArray(merged.segments) ? merged.segments : [];
+        const incomingHasConfirmed = incomingSegs.some(function (seg) {
+          return seg && seg.user_confirmed === true;
+        });
+        if (prevConfirmed.length > 0 && !incomingHasConfirmed) {
+          merged.segments = prev.segments;
+        }
+      }
+
+      const rowVals = serializeHrSession_(merged, incomingTs);
+      if (prev) {
+        hrSheet.getRange(prev.rowNum, 1, 1, APP_HR_HEADERS.length).setValues([rowVals]);
+        prev.updated_at = incomingTs;
+        prev.linked_week = merged.linked_week;
+        prev.linked_day_key = merged.linked_day_key;
+        prev.link_status = merged.link_status;
+        prev.segments = Array.isArray(merged.segments) ? merged.segments : [];
+      } else {
+        appendBatch.push(rowVals);
+        existingById[id] = {
+          rowNum: lastRow + appendBatch.length + 1,
+          updated_at: incomingTs,
+          linked_week: merged.linked_week,
+          linked_day_key: merged.linked_day_key,
+          link_status: merged.link_status,
+          segments: Array.isArray(merged.segments) ? merged.segments : [],
+        };
+      }
+      synced += 1;
+    }
+
+    if (appendBatch.length > 0) {
+      const startRow = Math.max(hrSheet.getLastRow() + 1, 2);
+      hrSheet.getRange(startRow, 1, appendBatch.length, APP_HR_HEADERS.length).setValues(appendBatch);
+    }
+
+    return {
+      ok: true,
+      synced: synced,
+      skipped_stale: skippedStale,
+      warnings: warnings,
+      serverTime: new Date().toISOString(),
+    };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function readAppHeartRate_(ss) {
+  const sheet = ss.getSheetByName(APP_HR_TAB);
+  if (!sheet || sheet.getLastRow() < 2) {
+    return [];
+  }
+  const values = sheet.getRange(2, 1, sheet.getLastRow() - 1, APP_HR_HEADERS.length).getValues();
+  const out = [];
+  for (let i = 0; i < values.length; i++) {
+    const row = values[i];
+    const id = String(row[0] || "").trim();
+    if (!id) continue;
+    out.push({
+      schema_version: "1.0",
+      hr_workout_id: id,
+      updated_at: String(row[1] || ""),
+      source: String(row[2] || ""),
+      activity_type: String(row[3] || "WORKOUT"),
+      display_name: String(row[4] || "Workout"),
+      date_iso: String(row[5] || ""),
+      start_iso: String(row[6] || ""),
+      end_iso: String(row[7] || ""),
+      utc_offset_sec: numOrZero_(row[8]),
+      duration_sec: numOrZero_(row[9]),
+      linked_week: numOrNull_(row[10]),
+      linked_day_key: String(row[11] || ""),
+      link_status: String(row[12] || "unlinked"),
+      avg_hr: numOrNull_(row[13]),
+      max_hr: numOrNull_(row[14]),
+      min_hr: numOrNull_(row[15]),
+      active_kcal: numOrNull_(row[16]),
+      hr_recovery_1m: numOrNull_(row[17]),
+      sample_step_sec: numOrNull_(row[18]) || 15,
+      zones_sec: safeParseJsonObject_(row[19], { z1: 0, z2: 0, z3: 0, z4: 0, z5: 0 }),
+      segments: safeParseJsonArray_(row[20]),
+      hr_samples: safeParseJsonArray_(row[21]),
+    });
+  }
+  return out;
+}
+
+function serializeHrSession_(s, ts) {
+  const numCell = function (v) {
+    return v !== undefined && v !== null && v !== "" && !Number.isNaN(Number(v)) ? Number(v) : "";
+  };
+  return [
+    String(s.hr_workout_id).trim(),
+    ts,
+    String(s.source || ""),
+    String(s.activity_type || "WORKOUT"),
+    String(s.display_name || "Workout"),
+    String(s.date_iso || ""),
+    String(s.start_iso || ""),
+    String(s.end_iso || ""),
+    numCell(s.utc_offset_sec !== undefined ? s.utc_offset_sec : 0),
+    numCell(s.duration_sec !== undefined ? s.duration_sec : 0),
+    numCell(s.linked_week),
+    String(s.linked_day_key || ""),
+    String(s.link_status || "unlinked"),
+    numCell(s.avg_hr),
+    numCell(s.max_hr),
+    numCell(s.min_hr),
+    numCell(s.active_kcal),
+    numCell(s.hr_recovery_1m),
+    numCell(s.sample_step_sec || 15),
+    JSON.stringify(s.zones_sec && typeof s.zones_sec === "object" ? s.zones_sec : { z1: 0, z2: 0, z3: 0, z4: 0, z5: 0 }),
+    JSON.stringify(Array.isArray(s.segments) ? s.segments : []),
+    JSON.stringify(Array.isArray(s.hr_samples) ? s.hr_samples : []),
+  ];
+}
+
+function numOrNull_(val) {
+  if (val === "" || val === null || val === undefined) return null;
+  const n = Number(val);
+  return Number.isNaN(n) ? null : n;
+}
+
+function numOrZero_(val) {
+  const n = numOrNull_(val);
+  return n === null ? 0 : n;
+}
+
+function safeParseJsonArray_(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return [];
+  try {
+    const parsed = JSON.parse(s);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (_err) {
+    return [];
+  }
+}
+
+function safeParseJsonObject_(raw, fallback) {
+  const s = String(raw || "").trim();
+  if (!s) return fallback;
+  try {
+    const parsed = JSON.parse(s);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : fallback;
+  } catch (_err) {
+    return fallback;
+  }
 }
 
 function appendChunkedRows_(rows, key, obj, ts) {
