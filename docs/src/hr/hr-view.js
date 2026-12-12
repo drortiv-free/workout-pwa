@@ -53,34 +53,63 @@ export function formatZoneBreakdown(zonesSec) {
   const total = ZONE_META.reduce((acc, z) => acc + Math.max(0, Number(obj[z.key] || 0)), 0);
   return ZONE_META.map((z) => {
     const sec = Math.max(0, Number(obj[z.key] || 0));
-    const pct = total > 0 ? Math.round((sec / total) * 100) : 0;
+    const rawPct = total > 0 ? (sec / total) * 100 : 0;
+    const pct = Math.round(rawPct);
     const mins = Math.round(sec / 60);
-    return { ...z, sec, mins, pct };
+    return { ...z, sec, mins, pct, rawPct };
   });
+}
+
+function formatXAxisTick(mins, totalMin) {
+  if (totalMin > 120 && mins >= 60) {
+    if (mins % 60 === 0) return `${mins / 60}h`;
+    const h = Math.floor(mins / 60);
+    const rem = mins % 60;
+    return `${h}h${String(rem).padStart(2, "0")}`;
+  }
+  return `${mins}m`;
 }
 
 /**
  * Pure chart geometry model for a HeartRateSession v1.0.
  */
 export function buildHrChartModel(hrSession, hrZones) {
-  const width = 600;
-  const height = 220;
-  const pad = { top: 14, right: 12, bottom: 26, left: 36 };
+  const width = 400;
+  const height = 185;
+  const pad = { top: 16, right: 16, bottom: 24, left: 32 };
   const plotW = width - pad.left - pad.right;
   const plotH = height - pad.top - pad.bottom;
 
   const z = resolveHrZones(hrZones);
   const step = Math.max(1, Number((hrSession && hrSession.sample_step_sec) || DEFAULT_SAMPLE_STEP_SEC));
   const samples = Array.isArray(hrSession && hrSession.hr_samples) ? hrSession.hr_samples : [];
-  const validVals = samples.filter((v) => v !== null && v !== undefined && Number.isFinite(Number(v)) && Number(v) > 0).map(Number);
 
-  const dataMin = validVals.length ? Math.min(...validVals) : 80;
-  const dataMax = validVals.length ? Math.max(...validVals) : z.hr_max;
-  const minY = Math.max(50, Math.floor((Math.min(dataMin, z.bounds.z1_max - 10) - 5) / 10) * 10);
-  const maxY = Math.min(220, Math.ceil((Math.max(dataMax, z.bounds.z4_max + 8) + 5) / 10) * 10);
+  let dataMin = Infinity;
+  let dataMax = -Infinity;
+  let validCount = 0;
+  for (const v of samples) {
+    if (v === null || v === undefined || v === "") continue;
+    const n = Number(v);
+    if (!Number.isFinite(n) || n <= 0) continue;
+    if (n < dataMin) dataMin = n;
+    if (n > dataMax) dataMax = n;
+    validCount += 1;
+  }
+  const hasSamples = validCount > 0;
+  if (!hasSamples) {
+    dataMin = 80;
+    dataMax = z.hr_max;
+  }
+
+  const minY = Math.max(35, Math.floor((Math.min(dataMin, z.bounds.z1_max - 10) - 5) / 10) * 10);
+  const maxY = Math.min(250, Math.ceil((Math.max(dataMax, z.bounds.z4_max + 8) + 5) / 10) * 10);
   const ySpan = Math.max(20, maxY - minY);
 
-  const totalSec = Math.max(step, samples.length * step);
+  const sessionDurSec = Number((hrSession && hrSession.duration_sec) || 0);
+  const totalSec =
+    samples.length > 0
+      ? samples.length * step
+      : Math.max(step, Number.isFinite(sessionDurSec) && sessionDurSec > 0 ? sessionDurSec : step);
   const totalMin = totalSec / 60;
 
   const xForSec = (sec) => pad.left + (Math.max(0, Math.min(sec, totalSec)) / totalSec) * plotW;
@@ -130,7 +159,7 @@ export function buildHrChartModel(hrSession, hrZones) {
 
   for (let i = 0; i < samples.length; i++) {
     const v = samples[i];
-    if (v === null || v === undefined || !Number.isFinite(Number(v)) || Number(v) <= 0) {
+    if (v === null || v === undefined || v === "" || !Number.isFinite(Number(v)) || Number(v) <= 0) {
       flushRun();
       continue;
     }
@@ -139,29 +168,49 @@ export function buildHrChartModel(hrSession, hrZones) {
   }
   flushRun();
 
-  // Metcon segment highlight rectangle
+  // Metcon segment highlight rectangle (clamped label X & NaN-safe bounds)
   const metcon = getPrimaryMetconSegment(hrSession);
   let metconRect = null;
-  if (metcon && metcon.end_offset_sec > metcon.start_offset_sec) {
-    const x1 = xForSec(metcon.start_offset_sec);
-    const x2 = xForSec(metcon.end_offset_sec);
-    metconRect = {
-      x: x1,
-      y: pad.top,
-      width: Math.max(4, x2 - x1),
-      height: plotH,
-      label: `Metcon ${Math.round(metcon.duration_sec / 60)}m`,
-    };
+  if (metcon) {
+    const rawStart = Number(metcon.start_offset_sec);
+    const rawEnd = Number(metcon.end_offset_sec);
+    if (Number.isFinite(rawStart) && Number.isFinite(rawEnd) && rawEnd > rawStart) {
+      const x1 = xForSec(rawStart);
+      const x2 = xForSec(rawEnd);
+      const rectW = Math.max(4, x2 - x1);
+      const rawDur = Number(metcon.duration_sec);
+      const effDur = Number.isFinite(rawDur) && rawDur > 0 ? rawDur : rawEnd - rawStart;
+      const labelMins = Math.max(1, Math.round(effDur / 60));
+      const labelX = Math.max(pad.left + 34, Math.min(pad.left + plotW - 34, x1 + rectW / 2));
+      metconRect = {
+        x: x1,
+        y: pad.top,
+        width: rectW,
+        height: plotH,
+        labelX,
+        label: `Metcon ${labelMins}m`,
+      };
+    }
   }
 
-  // X-axis minute ticks (~4-6 evenly spaced ticks)
-  const tickStepMin = totalMin <= 20 ? 5 : totalMin <= 45 ? 10 : totalMin <= 90 ? 15 : 20;
+  // Dynamic X-axis ticks (~4-6 evenly spaced ticks across short sprints through >3h endurance sessions)
+  let tickStepMin;
+  if (totalMin <= 20) tickStepMin = 5;
+  else if (totalMin <= 45) tickStepMin = 10;
+  else if (totalMin <= 90) tickStepMin = 15;
+  else if (totalMin <= 150) tickStepMin = 30;
+  else if (totalMin <= 360) tickStepMin = 60;
+  else tickStepMin = Math.max(60, Math.ceil(totalMin / 5 / 60) * 60);
+
   const xTicks = [];
+  let lastTickMin = 0;
   for (let m = 0; m <= Math.floor(totalMin); m += tickStepMin) {
-    xTicks.push({ x: xForSec(m * 60), label: `${m}m` });
+    xTicks.push({ x: xForSec(m * 60), min: m, label: formatXAxisTick(m, totalMin) });
+    lastTickMin = m;
   }
-  if (xTicks.length && totalMin - parseInt(xTicks[xTicks.length - 1].label, 10) >= tickStepMin * 0.45) {
-    xTicks.push({ x: xForSec(totalSec), label: `${Math.round(totalMin)}m` });
+  if (xTicks.length && totalMin - lastTickMin >= tickStepMin * 0.45) {
+    const endM = Math.round(totalMin);
+    xTicks.push({ x: xForSec(totalSec), min: endM, label: formatXAxisTick(endM, totalMin) });
   }
 
   // Y-axis ticks (3-4 clean BPM labels)
@@ -176,19 +225,26 @@ export function buildHrChartModel(hrSession, hrZones) {
     if (!samples.length) return null;
     const r = Math.max(0, Math.min(1, Number(ratio || 0)));
     const idx = Math.min(samples.length - 1, Math.max(0, Math.round(r * (samples.length - 1))));
-    const bpm = samples[idx];
-    const sec = Math.round((idx + 0.5) * step);
-    const mins = Math.floor(sec / 60);
-    const remSec = sec % 60;
-    const zone = bpm ? classifyHrZone(bpm, z) : null;
-    const inMetcon = Boolean(metcon && sec >= metcon.start_offset_sec && sec <= metcon.end_offset_sec);
+    const rawBpm = samples[idx];
+    const parsedBpm = rawBpm !== null && rawBpm !== undefined && rawBpm !== "" ? Number(rawBpm) : NaN;
+    const validBpm = Number.isFinite(parsedBpm) && parsedBpm > 0 ? parsedBpm : null;
+    const exactSec = (idx + 0.5) * step;
+    const displaySec = Math.round(exactSec);
+    const mins = Math.floor(displaySec / 60);
+    const remSec = displaySec % 60;
+    const zone = validBpm !== null ? classifyHrZone(validBpm, z) : null;
+    const metStart = metcon && Number.isFinite(Number(metcon.start_offset_sec)) ? Number(metcon.start_offset_sec) : null;
+    const metEnd = metcon && Number.isFinite(Number(metcon.end_offset_sec)) ? Number(metcon.end_offset_sec) : null;
+    const inMetcon = Boolean(
+      metStart !== null && metEnd !== null && metEnd > metStart && exactSec >= metStart && exactSec <= metEnd
+    );
     return {
       index: idx,
-      x: xForSec(sec),
-      y: bpm ? yForBpm(bpm) : null,
-      offsetSec: sec,
+      x: xForSec(exactSec),
+      y: validBpm !== null ? yForBpm(validBpm) : null,
+      offsetSec: displaySec,
       offsetLabel: `${mins}:${String(remSec).padStart(2, "0")}`,
-      bpm: bpm !== null && bpm !== undefined ? Number(bpm) : null,
+      bpm: validBpm,
       zone: zone ? zone.toUpperCase() : "—",
       inMetcon,
     };
@@ -203,6 +259,7 @@ export function buildHrChartModel(hrSession, hrZones) {
     minY,
     maxY,
     totalSec,
+    hasSamples,
     zoneBands,
     linePaths,
     areaPaths,
@@ -229,7 +286,7 @@ export function renderHrSvg(hrSession, hrZones) {
     .map(
       (t) =>
         `<line x1="${model.pad.left}" y1="${t.y.toFixed(1)}" x2="${model.pad.left + model.plotW}" y2="${t.y.toFixed(1)}" class="hr-grid-line" />
-         <text x="${model.pad.left - 6}" y="${(t.y + 4).toFixed(1)}" text-anchor="end" class="hr-axis-text">${esc(t.label)}</text>`
+         <text x="${model.pad.left - 5}" y="${(t.y + 3.5).toFixed(1)}" text-anchor="end" class="hr-axis-text">${esc(t.label)}</text>`
     )
     .join("");
 
@@ -242,11 +299,14 @@ export function renderHrSvg(hrSession, hrZones) {
 
   const metconSvg = model.metconRect
     ? `<rect x="${model.metconRect.x.toFixed(1)}" y="${model.metconRect.y}" width="${model.metconRect.width.toFixed(1)}" height="${model.metconRect.height}" class="hr-metcon-band" />
-       <text x="${(model.metconRect.x + model.metconRect.width / 2).toFixed(1)}" y="${model.metconRect.y + 13}" text-anchor="middle" class="hr-metcon-label">${esc(model.metconRect.label)}</text>`
+       <text x="${model.metconRect.labelX.toFixed(1)}" y="${model.metconRect.y + 12}" text-anchor="middle" class="hr-metcon-label">${esc(model.metconRect.label)}</text>`
     : "";
 
   const areasSvg = model.areaPaths.map((d) => `<path d="${d}" class="hr-area-path" />`).join("");
   const linesSvg = model.linePaths.map((d) => `<path d="${d}" class="hr-line-path" />`).join("");
+  const emptySvg = !model.hasSamples
+    ? `<text x="${(model.pad.left + model.plotW / 2).toFixed(1)}" y="${(model.pad.top + model.plotH / 2 + 4).toFixed(1)}" text-anchor="middle" class="hr-axis-text">No HR samples recorded</text>`
+    : "";
 
   return `
     <svg
@@ -254,15 +314,16 @@ export function renderHrSvg(hrSession, hrZones) {
       viewBox="0 0 ${model.width} ${model.height}"
       role="img"
       aria-label="Workout heart rate progress chart"
-      preserveAspectRatio="none"
+      preserveAspectRatio="xMidYMid meet"
     >
       ${bandsSvg}
       ${gridSvg}
       ${metconSvg}
       ${areasSvg}
       ${linesSvg}
+      ${emptySvg}
       <line class="hr-scrub-line hidden" x1="0" y1="${model.pad.top}" x2="0" y2="${model.pad.top + model.plotH}" />
-      <circle class="hr-scrub-dot hidden" cx="0" cy="0" r="5" />
+      <circle class="hr-scrub-dot hidden" cx="0" cy="0" r="4" />
       ${xAxisSvg}
     </svg>
   `;
@@ -296,7 +357,7 @@ export function renderHrCard({
   const pickerBtnHtml =
     totalSyncedCount > 0 || hrConfigured
       ? `<button type="button" class="btn btn-ghost btn-xs" data-action="hr-open-picker">
-           ${session ? "Match" : "Pick Workout"}
+           ${session ? "Match" : "Pick Recent Workout"}
          </button>`
       : "";
 
@@ -306,7 +367,7 @@ export function renderHrCard({
         <div class="hr-head">
           <div class="hr-title-wrap">
             <h2 class="hr-title">♥ Heart Rate</h2>
-            <span class="hr-badge hr-badge-muted">No match</span>
+            <span class="hr-badge hr-badge-muted">No HR workout matched</span>
           </div>
           <div class="hr-head-actions">
             ${syncBtnHtml}
@@ -324,6 +385,9 @@ export function renderHrCard({
   const zones = formatZoneBreakdown(session.zones_sec);
   const durationMin = Math.max(1, Math.round((session.duration_sec || 0) / 60));
   const localStart = formatLocalTimeFromIso(session.start_iso, session.utc_offset_sec);
+  const hasValidSamples =
+    Array.isArray(session.hr_samples) &&
+    session.hr_samples.some((v) => v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v)) && Number(v) > 0);
 
   const linkChipLabel =
     session.source === "local-demo"
@@ -338,8 +402,15 @@ export function renderHrCard({
     { label: "Max HR", val: session.max_hr ? `${session.max_hr} bpm` : "—" },
     { label: "Calories", val: session.active_kcal ? `${session.active_kcal} kcal` : "—" },
   ];
-  if (session.hr_recovery_1m !== null && session.hr_recovery_1m !== undefined) {
-    kpis.push({ label: "1m HRR", val: `-${session.hr_recovery_1m} bpm` });
+  const hrrVal = Number(session.hr_recovery_1m);
+  if (
+    session.hr_recovery_1m !== null &&
+    session.hr_recovery_1m !== undefined &&
+    session.hr_recovery_1m !== "" &&
+    Number.isFinite(hrrVal) &&
+    hrrVal > 0
+  ) {
+    kpis.push({ label: "1m HRR", val: `-${Math.round(hrrVal)} bpm` });
   }
 
   const kpiHtml = kpis
@@ -351,12 +422,22 @@ export function renderHrCard({
     )
     .join("");
 
+  const hasMetconBounds =
+    Boolean(metcon) &&
+    Number.isFinite(Number(metcon.start_offset_sec)) &&
+    Number.isFinite(Number(metcon.end_offset_sec)) &&
+    Number(metcon.end_offset_sec) > Number(metcon.start_offset_sec);
+
   let metconHtml = "";
-  if (metcon) {
-    const mStart = Math.round(metcon.start_offset_sec / 60);
-    const mEnd = Math.round(metcon.end_offset_sec / 60);
-    const mDur = Math.max(1, Math.round(metcon.duration_sec / 60));
-    const z45Min = Math.round((metcon.z4_z5_sec || 0) / 60);
+  if (metcon && hasMetconBounds) {
+    const startSec = Math.max(0, Number(metcon.start_offset_sec));
+    const endSec = Math.max(startSec, Number(metcon.end_offset_sec));
+    const mStart = Math.round(startSec / 60);
+    const mEnd = Math.round(endSec / 60);
+    const rawDurSec = Number(metcon.duration_sec);
+    const durSec = Number.isFinite(rawDurSec) && rawDurSec > 0 ? rawDurSec : endSec - startSec;
+    const mDur = Math.max(1, mEnd > mStart ? mEnd - mStart : Math.round(durSec / 60));
+    const z45Min = Math.round((Number(metcon.z4_z5_sec) || 0) / 60);
     const tagText = metcon.user_confirmed ? "Confirmed" : `Auto · ${metcon.confidence || "med"}`;
     metconHtml = `
       <div class="hr-metcon-strip">
@@ -366,10 +447,10 @@ export function renderHrCard({
             <span class="hr-badge hr-badge-metcon">${esc(tagText)}</span>
           </div>
           <div class="hr-metcon-stats">
-            ${mStart}–${mEnd}m (${mDur}m) · avg <strong>${esc(metcon.avg_hr ?? "—")}</strong> / max <strong>${esc(
+            ${esc(mStart)}–${esc(mEnd)}m (${esc(mDur)}m) · avg <strong>${esc(metcon.avg_hr ?? "—")}</strong> / max <strong>${esc(
               metcon.max_hr ?? "—"
-            )}</strong> bpm${metcon.pct_hrmax_avg ? ` (${metcon.pct_hrmax_avg}% max)` : ""}${
-              z45Min > 0 ? ` · Z4–5 ${z45Min}m` : ""
+            )}</strong> bpm${metcon.pct_hrmax_avg ? ` (${esc(metcon.pct_hrmax_avg)}% max)` : ""}${
+              z45Min > 0 ? ` · Z4–5 ${esc(z45Min)}m` : ""
             }
           </div>
         </div>
@@ -393,13 +474,13 @@ export function renderHrCard({
   if (adjustOpen) {
     const startVal = adjustDraft
       ? adjustDraft.startMin
-      : metcon
-        ? Math.round(metcon.start_offset_sec / 60)
+      : hasMetconBounds
+        ? Math.round(Number(metcon.start_offset_sec) / 60)
         : Math.max(0, Math.round(durationMin * 0.6));
     const endVal = adjustDraft
       ? adjustDraft.endMin
-      : metcon
-        ? Math.round(metcon.end_offset_sec / 60)
+      : hasMetconBounds
+        ? Math.round(Number(metcon.end_offset_sec) / 60)
         : Math.min(durationMin, startVal + 12);
     const blockOptions = (dayObj && Array.isArray(dayObj.blocks) ? dayObj.blocks : [])
       .map((b) => {
@@ -416,17 +497,17 @@ export function renderHrCard({
           <div class="hr-stepper">
             <span class="hr-kpi-label">Start (min)</span>
             <div class="hr-stepper-controls">
-              <button type="button" class="btn btn-secondary btn-xs" data-action="hr-step-start" data-delta="-1">−1</button>
-              <span class="hr-step-val" id="hr-adj-start-val">${startVal}m</span>
-              <button type="button" class="btn btn-secondary btn-xs" data-action="hr-step-start" data-delta="1">+1</button>
+              <button type="button" class="btn btn-secondary btn-xs" data-action="hr-step-start" data-delta="-1" aria-label="Decrease Metcon start minute">−1</button>
+              <span class="hr-step-val" id="hr-adj-start-val">${esc(startVal)}m</span>
+              <button type="button" class="btn btn-secondary btn-xs" data-action="hr-step-start" data-delta="1" aria-label="Increase Metcon start minute">+1</button>
             </div>
           </div>
           <div class="hr-stepper">
             <span class="hr-kpi-label">End (min)</span>
             <div class="hr-stepper-controls">
-              <button type="button" class="btn btn-secondary btn-xs" data-action="hr-step-end" data-delta="-1">−1</button>
-              <span class="hr-step-val" id="hr-adj-end-val">${endVal}m</span>
-              <button type="button" class="btn btn-secondary btn-xs" data-action="hr-step-end" data-delta="1">+1</button>
+              <button type="button" class="btn btn-secondary btn-xs" data-action="hr-step-end" data-delta="-1" aria-label="Decrease Metcon end minute">−1</button>
+              <span class="hr-step-val" id="hr-adj-end-val">${esc(endVal)}m</span>
+              <button type="button" class="btn btn-secondary btn-xs" data-action="hr-step-end" data-delta="1" aria-label="Increase Metcon end minute">+1</button>
             </div>
           </div>
         </div>
@@ -451,10 +532,10 @@ export function renderHrCard({
   }
 
   const zoneBarSegs = zones
-    .filter((z) => z.pct > 0)
+    .filter((z) => z.sec > 0)
     .map(
       (z) =>
-        `<div class="hr-zone-seg" style="width:${z.pct}%;background:${z.colorVar}" title="${esc(z.label)} ${z.mins}m (${z.pct}%)"></div>`
+        `<div class="hr-zone-seg" style="width:${z.rawPct.toFixed(2)}%;background:${z.colorVar}" title="${esc(z.label)} ${esc(z.mins)}m (${esc(z.pct)}%)"></div>`
     )
     .join("");
 
@@ -462,7 +543,7 @@ export function renderHrCard({
     .map(
       (z) => `<span class="hr-zone-chip">
         <span class="hr-zone-dot" style="background:${z.colorVar}"></span>
-        ${esc(z.label)} ${z.mins}m
+        ${esc(z.label)} ${esc(z.mins)}m
       </span>`
     )
     .join("");
@@ -490,7 +571,9 @@ export function renderHrCard({
       ${adjustHtml}
 
       <div class="hr-chart-wrap" data-hr-chart="${esc(session.hr_workout_id)}">
-        <div class="hr-scrub-readout" data-hr-scrub-readout>Tap or drag chart to inspect HR</div>
+        <div class="hr-scrub-readout" data-hr-scrub-readout>${
+          hasValidSamples ? "Tap or drag chart to inspect HR" : "No heart-rate time-series samples recorded"
+        }</div>
         ${renderHrSvg(session, hrZones)}
       </div>
 
@@ -524,7 +607,7 @@ export function renderHrPickerModalBody({ sessions, activeWeek, activeDayKey, sh
   if (!visible.length) {
     return `<div class="hr-picker-empty">
       <p class="muted">No synced heart-rate workouts found${showAllTypes ? "" : " (hiding walks)"}.</p>
-      <p class="muted-sm">Tap <strong>Sync Recent Workouts</strong> above to fetch from your HR source.</p>
+      <p class="muted-sm">Tap <strong>Sync Recent</strong> above to fetch from your HR source.</p>
     </div>`;
   }
 

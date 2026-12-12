@@ -5,6 +5,7 @@ import {
   applyManualMetconSegment,
   computeSegmentStats,
   detectWorkoutSegments,
+  extractConditioningBlocks,
   parsePrescribedDurationMin,
 } from "../docs/src/hr/hr-segments.js";
 
@@ -28,7 +29,7 @@ test("parsePrescribedDurationMin extracts clock durations cleanly", () => {
 });
 
 test("detectWorkoutSegments isolates Thursday Dec 10-style 15m Aerobic FBB EMOM inside a 78m hybrid session", () => {
-  // Modeled directly on Dror's verified Dec 10 Apple Watch curve (hr_max = 176):
+  // Modeled on a verified hybrid 78-minute Apple Watch curve (hr_max = 176):
   // 0-15m warm-up (~98-105), 15-45m WL/Strength (~108-117 with brief 15s spikes to 138 then 2m rests),
   // 45-60m 16m Aerobic FBB EMOM (sustained 126-135, peak 144), 60-78m cooldown/accessories (110-115).
   const samples = makeBinnedCurve([
@@ -166,4 +167,169 @@ test("applyManualMetconSegment recalculates stats cleanly and marks user_confirm
   assert.equal(updated[0].user_confirmed, true);
   assert.equal(updated[0].avg_hr, 155);
   assert.equal(updated[0].linked_block_key, "5");
+
+  // Out-of-bounds startMin clamps cleanly to a full 1-min tail window (not a 15s stub)
+  const clamped = applyManualMetconSegment(hrSession, { startMin: 70, endMin: 80, hrZones: { hr_max: 176 } });
+  assert.equal(clamped[0].start_offset_sec, 1740);
+  assert.equal(clamped[0].end_offset_sec, 1800);
+  assert.equal(clamped[0].duration_sec, 60);
+
+  // Empty 0-second session returns no fabricated manual segment
+  const emptySeg = applyManualMetconSegment({ duration_sec: 0, sample_step_sec: 15, hr_samples: [] }, { startMin: 5, endMin: 15 });
+  assert.equal(emptySeg.length, 0);
+});
+
+test("parsePrescribedDurationMin and extractConditioningBlocks reject rest/warm-up false matches and parse compact formats", () => {
+  assert.equal(parsePrescribedDurationMin("3x5 @ 80% Rest 2 min"), null);
+  assert.equal(parsePrescribedDurationMin("3x5 @ 80% Rest 3 min"), null);
+  assert.equal(parsePrescribedDurationMin("Back Squat · Rest 3:00"), null);
+  assert.equal(parsePrescribedDurationMin("4 sets: 4:00 on / 2:00 off"), null);
+  assert.equal(parsePrescribedDurationMin("10:00 AM class"), null);
+  assert.equal(parsePrescribedDurationMin("16m AMRAP"), 16);
+  assert.equal(parsePrescribedDurationMin("EMOM 16"), 16);
+  assert.equal(parsePrescribedDurationMin("40-min Murph For Time"), 40);
+  assert.equal(parsePrescribedDurationMin("4. 2:00 on / 2:00 off x5 (20m)"), 20);
+
+  const dayPlan = {
+    blocks: [
+      {
+        block_key: "0",
+        title: "0. Warm-Up (12m)",
+        format: "notes_block",
+        items: [{ exercise: "Easy Cardio Bike", display_title: "6m Cardio Bike + Mobility", rest: "0s" }],
+      },
+      {
+        block_key: "4",
+        title: "4. Erg Intervals",
+        format: "interval",
+        items: [{ exercise: "4x500m Row", display_title: "4x500m Row", rest: "3:00" }],
+      },
+    ],
+  };
+  const blocks = extractConditioningBlocks(dayPlan);
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0].block_key, "4");
+  assert.equal(blocks[0].prescribed_min, null); // Did NOT parse rest: "3:00" as 3m
+});
+
+test("detectWorkoutSegments handles standalone 20m aerobic EMOM, 2:00/2:00 intervals, 3-5m sprints, null dropouts, 40m WODs, and Z3 leg supersets", () => {
+  // 1. Standalone 20m aerobic EMOM (conditioning-dominant session)
+  const standaloneEmom = makeBinnedCurve([
+    [3, 104],
+    [20, (i) => 132 + (i % 4 === 0 ? 5 : 0)],
+    [2, 110],
+  ]);
+  const emomSegs = detectWorkoutSegments(
+    { hr_samples: standaloneEmom, duration_sec: 1500, sample_step_sec: 15 },
+    { dayPlan: { blocks: [{ block_key: "1", title: "1. 20:00 Quality EMOM (20m)", format: "emom", items: [] }] }, hrZones: { hr_max: 176 } }
+  );
+  assert.equal(emomSegs.length, 1);
+  assert.ok(emomSegs[0].duration_sec >= 18 * 60 && emomSegs[0].duration_sec <= 21 * 60);
+
+  // 2. 2:00 on / 2:00 off intervals (105s low-HR valleys)
+  const twoOnTwoOff = makeBinnedCurve([
+    [30, (i) => (i % 12 === 0 ? 132 : 105)],
+    [
+      20,
+      (i) => {
+        const pos = i % 16;
+        if (pos < 8) return 158 + pos * 2;
+        if (pos === 8) return 138;
+        return 112;
+      },
+    ],
+    [10, 106],
+  ]);
+  const ivSegs = detectWorkoutSegments(
+    { hr_samples: twoOnTwoOff, duration_sec: 3600, sample_step_sec: 15 },
+    { dayPlan: { blocks: [{ block_key: "4", title: "4. 2:00 on / 2:00 off x5 (20m)", format: "interval", items: [] }] }, hrZones: { hr_max: 176 } }
+  );
+  assert.equal(ivSegs.length, 1);
+  assert.ok(ivSegs[0].duration_sec >= 16 * 60 && ivSegs[0].duration_sec <= 21 * 60);
+
+  // 3. Short 4m Z4-5 Fran sprint (45s ramp, immediate stop) & untagged Finisher
+  const franNoCool = makeBinnedCurve([
+    [35, (i) => (i % 12 === 0 ? 132 : 105)],
+    [0.75, 115],
+    [3.25, 168],
+  ]);
+  const franSegs = detectWorkoutSegments(
+    { hr_samples: franNoCool, duration_sec: franNoCool.length * 15, sample_step_sec: 15 },
+    { dayPlan: { blocks: [{ block_key: "4", title: "4. Finisher: Fran 21-15-9", format: "notes_block", items: [] }] }, hrZones: { hr_max: 176 } }
+  );
+  assert.equal(franSegs.length, 1);
+  assert.equal(franSegs[0].linked_block_key, "4");
+
+  // 4. Lower-body Zone-3 hypertrophy superset under pure-strength plan -> rejected
+  const lowerSuperset = makeBinnedCurve([
+    [10, 100],
+    [25, (i) => (i % 12 <= 1 ? 130 : 104)],
+    [14, (i) => (i % 8 < 5 ? 140 : 124)],
+    [10, 102],
+  ]);
+  const supersetSegs = detectWorkoutSegments(
+    { hr_samples: lowerSuperset, duration_sec: lowerSuperset.length * 15, sample_step_sec: 15 },
+    {
+      dayPlan: {
+        blocks: [
+          { block_key: "1", title: "1. Back Squat", format: "wave", items: [] },
+          { block_key: "2", title: "2. RDL + Lunge Superset", format: "superset", items: [] },
+        ],
+      },
+      hrZones: { hr_max: 176 },
+    }
+  );
+  assert.equal(supersetSegs.length, 0);
+
+  // 5. 9m Metcon with 105s null PPG dropout -> bridged cleanly
+  const nullGap = [
+    ...makeBinnedCurve([[30, 105], [3.5, 162]]),
+    ...Array(7).fill(null),
+    ...makeBinnedCurve([[3.5, 164], [10, 106]]),
+  ];
+  const dropoutSegs = detectWorkoutSegments(
+    { hr_samples: nullGap, duration_sec: nullGap.length * 15, sample_step_sec: 15 },
+    { hrZones: { hr_max: 176 } }
+  );
+  assert.equal(dropoutSegs.length, 1);
+  assert.ok(dropoutSegs[0].duration_sec >= 8 * 60);
+
+  // 6. 40m Hero WOD (under raised 50m cap) -> detected
+  const heroWod = makeBinnedCurve([[15, 104], [40, 152], [10, 108]]);
+  const heroSegs = detectWorkoutSegments(
+    { hr_samples: heroWod, duration_sec: heroWod.length * 15, sample_step_sec: 15 },
+    { dayPlan: { blocks: [{ block_key: "2", title: "2. Hero WOD For Time (40m)", format: "for_time", items: [] }] }, hrZones: { hr_max: 176 } }
+  );
+  assert.equal(heroSegs.length, 1);
+  assert.ok(heroSegs[0].duration_sec >= 38 * 60);
+
+  // 7. Standalone EMOM & 2:00/2:00 intervals also work with zero dayPlan metadata
+  assert.equal(
+    detectWorkoutSegments({ hr_samples: standaloneEmom, duration_sec: 1500, sample_step_sec: 15 }, { hrZones: { hr_max: 176 } }).length,
+    1
+  );
+  assert.equal(
+    detectWorkoutSegments({ hr_samples: twoOnTwoOff, duration_sec: 3600, sample_step_sec: 15 }, { hrZones: { hr_max: 176 } }).length,
+    1
+  );
+
+  // 8. extractLogAnchors ignores done:false logs and never stacks +24 across multiple rows for one block
+  const twoCandidates = makeBinnedCurve([[10, 102], [10, 134], [10, 102], [10, 135], [10, 102]]);
+  const twoSess = {
+    start_iso: "2026-12-10T10:00:00Z",
+    end_iso: "2026-12-10T10:50:00Z",
+    hr_samples: twoCandidates,
+    duration_sec: 3000,
+    sample_step_sec: 15,
+  };
+  const twoPlan = { blocks: [{ block_key: "5", title: "5. Conditioning (10m)", format: "emom", items: [] }] };
+  // Five unchecked done:false logs near the first candidate (10:21Z) must NOT override the stronger second candidate (10:30-10:40Z)
+  const fakeLogs = [0, 1, 2, 3, 4].map((k) => ({
+    block_key: "5",
+    done: false,
+    updated_at: `2026-12-10T10:21:0${k}Z`,
+  }));
+  const picked = detectWorkoutSegments(twoSess, { dayPlan: twoPlan, dayLogs: fakeLogs, hrZones: { hr_max: 176 } });
+  assert.equal(picked.length, 1);
+  assert.ok(picked[0].start_offset_sec >= 28 * 60, `Expected second stronger span, got start=${picked[0].start_offset_sec / 60}m`);
 });

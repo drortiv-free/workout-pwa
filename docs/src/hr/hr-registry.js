@@ -11,7 +11,7 @@ const adapters = new Map();
 
 export function registerHrAdapter(adapter) {
   assertValidHrAdapter(adapter);
-  adapters.set(adapter.id, adapter);
+  adapters.set(String(adapter.id).trim(), adapter);
   return adapter;
 }
 

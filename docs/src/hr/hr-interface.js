@@ -62,12 +62,16 @@ export function resolveHrZones(rawZones) {
       ? Math.round(hrRestNum)
       : null;
 
-  const pcts = {
-    z1_max: numOr(cfg.z1_max, DEFAULT_ZONE_PCTS.z1_max),
-    z2_max: numOr(cfg.z2_max, DEFAULT_ZONE_PCTS.z2_max),
-    z3_max: numOr(cfg.z3_max, DEFAULT_ZONE_PCTS.z3_max),
-    z4_max: numOr(cfg.z4_max, DEFAULT_ZONE_PCTS.z4_max),
+  const rawPcts = cfg.pcts && typeof cfg.pcts === "object" ? cfg.pcts : cfg;
+  let pcts = {
+    z1_max: numOr(rawPcts.z1_max, DEFAULT_ZONE_PCTS.z1_max),
+    z2_max: numOr(rawPcts.z2_max, DEFAULT_ZONE_PCTS.z2_max),
+    z3_max: numOr(rawPcts.z3_max, DEFAULT_ZONE_PCTS.z3_max),
+    z4_max: numOr(rawPcts.z4_max, DEFAULT_ZONE_PCTS.z4_max),
   };
+  if (!(pcts.z1_max < pcts.z2_max && pcts.z2_max < pcts.z3_max && pcts.z3_max < pcts.z4_max && pcts.z4_max < 1)) {
+    pcts = { ...DEFAULT_ZONE_PCTS };
+  }
 
   const toBpm = (pct) => {
     if (hrRest !== null) {
@@ -161,12 +165,16 @@ export function computeHrRecovery1m(binnedSamples, sampleStepSec = DEFAULT_SAMPL
   const winBins = Math.max(1, Math.round(30 / step)); // 30s window (2 bins at 15s)
   const dropOffset = Math.max(1, Math.round(60 / step)); // +60s (4 bins at 15s)
   const minFollowOffset = Math.max(1, Math.round(45 / step)); // at least +45s
+  const recRadius = Math.max(1, Math.round(15 / step)); // +/-15s around +60s
+  const minWinValid = winBins <= 2 ? winBins : Math.ceil(winBins * 0.75);
 
   if (arr.length <= winBins + minFollowOffset) return null;
 
+  // Scan the ENTIRE session first so terminal peaks (with <45s trailing data) aren't ignored
   const winAvgs = [];
   let maxWinAvg = -1;
-  for (let i = 0; i <= arr.length - winBins - minFollowOffset; i++) {
+  const maxFollowStart = arr.length - winBins - minFollowOffset;
+  for (let i = 0; i <= arr.length - winBins; i++) {
     let sum = 0;
     let cnt = 0;
     for (let j = i; j < i + winBins; j++) {
@@ -176,10 +184,12 @@ export function computeHrRecovery1m(binnedSamples, sampleStepSec = DEFAULT_SAMPL
         cnt += 1;
       }
     }
-    if (cnt === 0) continue;
+    if (cnt < minWinValid) continue;
     const avg = sum / cnt;
-    winAvgs.push({ endIdx: i + winBins - 1, avg });
     if (avg > maxWinAvg) maxWinAvg = avg;
+    if (i <= maxFollowStart) {
+      winAvgs.push({ endIdx: i + winBins - 1, avg });
+    }
   }
 
   if (maxWinAvg < 115) return null;
@@ -190,18 +200,17 @@ export function computeHrRecovery1m(binnedSamples, sampleStepSec = DEFAULT_SAMPL
   for (const w of winAvgs) {
     if (w.avg < nearPeakFloor) continue;
     const targetIdx = Math.min(arr.length - 1, w.endIdx + dropOffset);
+    const kStart = Math.max(w.endIdx + minFollowOffset, targetIdx - recRadius);
+    const kEnd = Math.min(arr.length - 1, targetIdx + recRadius);
+    const spanLen = kEnd - kStart + 1;
     const recVals = [];
-    for (
-      let k = Math.max(w.endIdx + minFollowOffset, targetIdx - 1);
-      k <= Math.min(arr.length - 1, targetIdx + 1);
-      k++
-    ) {
+    for (let k = kStart; k <= kEnd; k++) {
       const v = arr[k];
       if (v !== null && v !== undefined && Number.isFinite(Number(v)) && Number(v) > 0) {
         recVals.push(Number(v));
       }
     }
-    if (!recVals.length) continue;
+    if (recVals.length < Math.ceil(spanLen * 0.5)) continue;
     const recAvg = recVals.reduce((a, b) => a + b, 0) / recVals.length;
     const drop = Math.round(w.avg - recAvg);
     if (bestDrop === null || drop > bestDrop) {
@@ -209,8 +218,8 @@ export function computeHrRecovery1m(binnedSamples, sampleStepSec = DEFAULT_SAMPL
     }
   }
 
-  if (bestDrop === null) return null;
-  return bestDrop >= 0 ? bestDrop : 0;
+  if (bestDrop === null || bestDrop <= 0) return null;
+  return bestDrop;
 }
 
 /**
@@ -239,9 +248,13 @@ export function normalizeHeartRateSession(raw, hrZones) {
   const endIso = String(raw.end_iso || "").trim();
   const startMs = Date.parse(startIso);
   const endMs = Date.parse(endIso);
-  const utcOffsetSec = parseUtcOffsetSeconds(
-    raw.utc_offset_sec !== undefined ? raw.utc_offset_sec : raw.startUtcOffset
-  );
+  const rawOffset =
+    raw.utc_offset_sec !== undefined
+      ? raw.utc_offset_sec
+      : raw.startUtcOffset !== undefined
+        ? raw.startUtcOffset
+        : extractIsoOffset(startIso);
+  const utcOffsetSec = parseUtcOffsetSeconds(rawOffset);
 
   const computedDur =
     Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs
@@ -261,6 +274,7 @@ export function normalizeHeartRateSession(raw, hrZones) {
   let weightedAvg = null;
 
   if (Array.isArray(raw.raw_samples) && raw.raw_samples.length > 0 && Number.isFinite(startMs)) {
+    const hasEndBound = Number.isFinite(endMs) && endMs > startMs;
     const clean = [];
     for (const pt of raw.raw_samples) {
       if (!pt) continue;
@@ -270,40 +284,52 @@ export function normalizeHeartRateSession(raw, hrZones) {
           : Date.parse(String(pt.time_iso || ""));
       const bpm = Number(pt.bpm);
       if (!Number.isFinite(tMs) || !Number.isFinite(bpm) || bpm <= 20 || bpm >= 250) continue;
+      // Keep only points inside the workout window (allowing +1s tail tolerance for physical_time < end+1s)
+      if (tMs < startMs) continue;
+      if (hasEndBound && tMs > endMs + 1000) continue;
       clean.push({ tMs, bpm });
     }
     // Sort chronologically ascending (Google Health returns reverse chronological order)
     clean.sort((a, b) => a.tMs - b.tMs);
 
     if (clean.length > 0) {
-      rawMin = Math.round(Math.min(...clean.map((p) => p.bpm)));
-      rawMax = Math.round(Math.max(...clean.map((p) => p.bpm)));
+      let minVal = Infinity;
+      let maxVal = -Infinity;
+      for (const pt of clean) {
+        if (pt.bpm < minVal) minVal = pt.bpm;
+        if (pt.bpm > maxVal) maxVal = pt.bpm;
+      }
+      rawMin = Math.round(minVal);
+      rawMax = Math.round(maxVal);
 
-      // Time-weighted average (capped at 60s per interval so optical dropouts don't dominate)
+      // Symmetric time-weighted average (capped at 60s per interval so optical dropouts don't dominate)
       if (clean.length === 1) {
         weightedAvg = Math.round(clean[0].bpm);
       } else {
         let weightedSum = 0;
         let totalWeight = 0;
         for (let i = 0; i < clean.length; i++) {
-          const prevDt = i > 0 ? Math.min(60, Math.max(1, (clean[i].tMs - clean[i - 1].tMs) / 1000)) : 5;
           const nextDt =
-            i < clean.length - 1 ? Math.min(60, Math.max(1, (clean[i + 1].tMs - clean[i].tMs) / 1000)) : prevDt;
-          const w = (prevDt + nextDt) / 2;
+            i < clean.length - 1 ? Math.min(60, Math.max(1, (clean[i + 1].tMs - clean[i].tMs) / 1000)) : null;
+          const prevDt =
+            i > 0 ? Math.min(60, Math.max(1, (clean[i].tMs - clean[i - 1].tMs) / 1000)) : nextDt;
+          const effNext = nextDt !== null ? nextDt : prevDt;
+          const w = (prevDt + effNext) / 2;
           weightedSum += clean[i].bpm * w;
           totalWeight += w;
         }
         weightedAvg = totalWeight > 0 ? Math.round(weightedSum / totalWeight) : Math.round(clean[0].bpm);
       }
 
-      const effectiveEndMs =
-        Number.isFinite(endMs) && endMs > startMs ? endMs : clean[clean.length - 1].tMs + stepSec * 1000;
+      const effectiveEndMs = hasEndBound ? endMs : clean[clean.length - 1].tMs + stepSec * 1000;
       const numBins = Math.max(1, Math.ceil((effectiveEndMs - startMs) / (stepSec * 1000)));
       const sums = new Array(numBins).fill(0);
       const counts = new Array(numBins).fill(0);
 
       for (const pt of clean) {
-        const idx = Math.floor((pt.tMs - startMs) / (stepSec * 1000));
+        const rawIdx = Math.floor((pt.tMs - startMs) / (stepSec * 1000));
+        // Clamp exact endMs (and <=1s tail tolerance) into the final bin so boundary samples aren't dropped
+        const idx = rawIdx >= numBins && pt.tMs <= effectiveEndMs + 1000 ? numBins - 1 : rawIdx;
         if (idx >= 0 && idx < numBins) {
           sums[idx] += pt.bpm;
           counts[idx] += 1;
@@ -317,38 +343,51 @@ export function normalizeHeartRateSession(raw, hrZones) {
         }
       }
 
-      // Linearly interpolate short gaps <= 3 bins (<= 45s) while leaving long dropouts null
-      let i = 0;
-      while (i < binned.length) {
-        if (binned[i] !== null) {
-          i += 1;
-          continue;
-        }
-        let j = i;
-        while (j < binned.length && binned[j] === null) j += 1;
-        const gapLen = j - i;
-        if (gapLen <= 3 && i > 0 && j < binned.length) {
-          const leftVal = binned[i - 1];
-          const rightVal = binned[j];
-          for (let g = 0; g < gapLen; g++) {
-            const frac = (g + 1) / (gapLen + 1);
-            binned[i + g] = Math.round(leftVal + (rightVal - leftVal) * frac);
+      // Linearly interpolate short gaps <= 45s while leaving longer dropouts null
+      const maxInterpBins = Math.floor(45 / stepSec);
+      if (maxInterpBins > 0) {
+        let i = 0;
+        while (i < binned.length) {
+          if (binned[i] !== null) {
+            i += 1;
+            continue;
           }
+          let j = i;
+          while (j < binned.length && binned[j] === null) j += 1;
+          const gapLen = j - i;
+          if (gapLen <= maxInterpBins && i > 0 && j < binned.length) {
+            const leftVal = binned[i - 1];
+            const rightVal = binned[j];
+            for (let g = 0; g < gapLen; g++) {
+              const frac = (g + 1) / (gapLen + 1);
+              binned[i + g] = Math.round(leftVal + (rightVal - leftVal) * frac);
+            }
+          }
+          i = j;
         }
-        i = j;
       }
     }
   } else if (Array.isArray(raw.hr_samples)) {
     binned = raw.hr_samples.map((v) => {
       if (v === null || v === undefined || v === "") return null;
       const n = Number(v);
-      return Number.isFinite(n) && n > 0 ? Math.round(n) : null;
+      return Number.isFinite(n) && n > 20 && n < 250 ? Math.round(n) : null;
     });
-    const valid = binned.filter((v) => v !== null);
-    if (valid.length > 0) {
-      rawMin = Math.min(...valid);
-      rawMax = Math.max(...valid);
-      weightedAvg = Math.round(valid.reduce((a, b) => a + b, 0) / valid.length);
+    let minVal = Infinity;
+    let maxVal = -Infinity;
+    let sumVal = 0;
+    let validCount = 0;
+    for (const v of binned) {
+      if (v === null) continue;
+      if (v < minVal) minVal = v;
+      if (v > maxVal) maxVal = v;
+      sumVal += v;
+      validCount += 1;
+    }
+    if (validCount > 0) {
+      rawMin = minVal;
+      rawMax = maxVal;
+      weightedAvg = Math.round(sumVal / validCount);
     }
   }
 
@@ -372,15 +411,27 @@ export function normalizeHeartRateSession(raw, hrZones) {
 
   const linkStatusRaw = String(raw.link_status || "unlinked").trim().toLowerCase();
   const linkStatus =
-    linkStatusRaw === "auto" || linkStatusRaw === "manual" || linkStatusRaw === "unlinked"
+    linkStatusRaw === "auto" ||
+    linkStatusRaw === "manual" ||
+    linkStatusRaw === "unlinked" ||
+    linkStatusRaw === "dismissed"
       ? linkStatusRaw
       : "unlinked";
 
-  const linkedWeek =
+  const linkedWeekRaw =
     raw.linked_week !== undefined && raw.linked_week !== null && raw.linked_week !== ""
       ? Number(raw.linked_week)
       : null;
-  const linkedDayKey = String(raw.linked_day_key || "").trim();
+  const linkedWeek = linkStatus === "dismissed" ? null : Number.isFinite(linkedWeekRaw) ? linkedWeekRaw : null;
+  const linkedDayKey = linkStatus === "dismissed" ? "" : String(raw.linked_day_key || "").trim();
+  const resolvedLinkStatus =
+    linkStatus === "dismissed"
+      ? "dismissed"
+      : linkedWeek && linkedDayKey
+        ? linkStatus === "unlinked"
+          ? "auto"
+          : linkStatus
+        : "unlinked";
 
   return {
     schema_version: HR_SCHEMA_VERSION,
@@ -403,15 +454,21 @@ export function normalizeHeartRateSession(raw, hrZones) {
     hr_samples: binned,
     zones_sec: zonesSec,
     segments: Array.isArray(raw.segments) ? raw.segments.map((s) => ({ ...s })) : [],
-    linked_week: Number.isFinite(linkedWeek) ? linkedWeek : null,
+    ...(raw.segments_cleared !== undefined ? { segments_cleared: Boolean(raw.segments_cleared) } : {}),
+    linked_week: linkedWeek,
     linked_day_key: linkedDayKey,
-    link_status: linkedWeek && linkedDayKey ? (linkStatus === "unlinked" ? "auto" : linkStatus) : "unlinked",
+    link_status: resolvedLinkStatus,
   };
+}
+
+function extractIsoOffset(isoStr) {
+  const m = String(isoStr || "").trim().match(/([+-]\d{2}:?\d{2})$/);
+  return m ? m[1] : 0;
 }
 
 function numOr(val, fallback) {
   const n = Number(val);
-  return Number.isFinite(n) && n > 0 && n <= 1 ? n : fallback;
+  return Number.isFinite(n) && n > 0 && n < 1 ? n : fallback;
 }
 
 function cleanIntOrNull(val) {

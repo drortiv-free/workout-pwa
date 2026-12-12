@@ -22,27 +22,18 @@ import {
 const API_BASE = "https://health.googleapis.com/v4/users/me/dataTypes";
 const AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_STORAGE_KEY = "workout_pwa_gh_token_v1";
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const OAUTH_STATE_RE = /^ghv4:[0-9a-f]{24}$/;
+const DEFAULT_FETCH_TIMEOUT_MS = 20_000;
+const MAX_EXERCISE_PAGES = 20;
+const MAX_HR_PAGES = 50;
 
 export const GOOGLE_HEALTH_SCOPES = Object.freeze([
   "https://www.googleapis.com/auth/googlehealth.activity_and_fitness.readonly",
   "https://www.googleapis.com/auth/googlehealth.health_metrics_and_measurements.readonly",
 ]);
 
-const GYM_EXERCISE_TYPES = new Set([
-  "WORKOUT",
-  "STRENGTH_TRAINING",
-  "WEIGHTS",
-  "WEIGHTLIFTING",
-  "CROSSFIT",
-  "HIIT",
-  "FUNCTIONAL_STRENGTH_TRAINING",
-  "HIGH_INTENSITY_INTERVAL_TRAINING",
-  "CIRCUIT_TRAINING",
-  "CORE_TRAINING",
-  "AEROBICS",
-  "BOOTCAMP",
-  "CALISTHENICS",
-]);
+const PASSIVE_EXERCISE_TYPES = new Set(["WALKING"]);
 
 function getSessionStore(storage) {
   if (storage) return storage;
@@ -61,8 +52,8 @@ function readCachedToken(storage, nowMs = Date.now()) {
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed.accessToken !== "string" || !parsed.accessToken) return null;
-    // Leave 60s safety buffer before expiry
-    if (Number(parsed.expiresAt || 0) <= nowMs + 60_000) {
+    const bufferMs = Number.isFinite(Number(parsed.bufferMs)) ? Math.max(0, Number(parsed.bufferMs)) : 60_000;
+    if (Number(parsed.expiresAt || 0) <= nowMs + bufferMs) {
       store.removeItem(TOKEN_STORAGE_KEY);
       return null;
     }
@@ -75,13 +66,17 @@ function readCachedToken(storage, nowMs = Date.now()) {
 function writeCachedToken(storage, accessToken, expiresInSec = 3600, nowMs = Date.now()) {
   const store = getSessionStore(storage);
   if (!store) return;
-  const ttlMs = Math.max(60, Number(expiresInSec || 3600)) * 1000;
+  const sec = Number(expiresInSec);
+  if (!Number.isFinite(sec) || sec <= 0) return;
+  const ttlMs = Math.round(sec) * 1000;
+  const bufferMs = Math.min(60_000, Math.floor(ttlMs / 4));
   try {
     store.setItem(
       TOKEN_STORAGE_KEY,
       JSON.stringify({
         accessToken: String(accessToken),
         expiresAt: nowMs + ttlMs,
+        bufferMs,
       })
     );
   } catch {
@@ -119,18 +114,25 @@ export function buildGoogleHealthAuthUrl({ clientId, redirectUri, state, loginHi
 
 /**
  * Extract stable short ID from Google Health resource name:
- * "users/123/dataTypes/exercise/dataPoints/9051233790930589880" -> "gh:9051233790930589880"
+ * "users/123/dataTypes/exercise/dataPoints/1000000000000000001" -> "gh:1000000000000000001"
  */
 export function extractGoogleHealthWorkoutId(dp) {
   const rawName = String((dp && dp.name) || "").trim();
   if (rawName) {
-    const parts = rawName.split("/");
+    const parts = rawName.split("/").filter(Boolean);
     const tail = parts[parts.length - 1];
-    if (tail) return `gh:${tail}`;
+    if (tail) {
+      const dsIdx = parts.indexOf("dataSources");
+      const ds = dsIdx >= 0 && dsIdx + 1 < parts.length - 1 ? parts[dsIdx + 1] : "";
+      return ds ? `gh:${ds}:${tail}` : `gh:${tail}`;
+    }
   }
   const ex = (dp && dp.exercise) || {};
   const iv = ex.interval || {};
-  return `gh:${iv.startTime || "unknown"}`;
+  if (iv.startTime) {
+    return iv.endTime ? `gh:${iv.startTime}_${iv.endTime}` : `gh:${iv.startTime}`;
+  }
+  return "gh:unknown";
 }
 
 /**
@@ -152,45 +154,97 @@ function addOneSecondIso(isoStr) {
   return new Date(ms + 1000).toISOString();
 }
 
-async function apiGetJson(url, token, fetchImpl, storage) {
-  const res = await fetchImpl(url, {
-    method: "GET",
-    headers: {
-      Authorization: `Bearer ${token}`,
-    },
-  });
+function isQuotaOrRateLimitError(errBody, detail) {
+  const reason =
+    (errBody &&
+      errBody.error &&
+      Array.isArray(errBody.error.errors) &&
+      errBody.error.errors[0] &&
+      errBody.error.errors[0].reason) ||
+    "";
+  const statusStr = (errBody && errBody.error && errBody.error.status) || "";
+  return /rate.?limit|quota|too.?many|resource_exhausted/i.test(`${reason} ${statusStr} ${detail || ""}`);
+}
 
-  if (res.status === 401 || res.status === 403) {
-    clearCachedToken(storage);
-    let detail = "";
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function apiGetJson(url, token, fetchImpl, storage, { timeoutMs = DEFAULT_FETCH_TIMEOUT_MS, retryDelayMs = 250 } = {}) {
+  const maxAttempts = 2; // Initial request + 1 retry on 429 / 503
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    let res;
     try {
-      const errBody = await res.json();
-      detail = (errBody && errBody.error && errBody.error.message) || "";
-    } catch {
-      // ignore
+      const opts = {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      };
+      if (controller) opts.signal = controller.signal;
+      res = await fetchImpl(url, opts);
+    } catch (fetchErr) {
+      if (fetchErr && fetchErr.name === "AbortError") {
+        throw new Error("Google Health request timed out. Please try again.");
+      }
+      throw fetchErr;
+    } finally {
+      if (timer) clearTimeout(timer);
     }
-    const err = new Error(
-      res.status === 401
-        ? "Google Health session expired. Tap Sync HR to sign in again."
-        : `Google Health access denied (${res.status})${detail ? `: ${detail}` : ""}`
-    );
-    err.status = res.status;
-    err.authError = true;
-    throw err;
-  }
 
-  if (!res.ok) {
-    let detail = "";
-    try {
-      const errBody = await res.json();
-      detail = (errBody && errBody.error && errBody.error.message) || "";
-    } catch {
-      // ignore
+    if ((res.status === 429 || res.status === 503) && attempt < maxAttempts) {
+      let waitMs = retryDelayMs;
+      const retryAfter = res.headers && typeof res.headers.get === "function" ? res.headers.get("Retry-After") : null;
+      const retryAfterSec = retryAfter !== null && retryAfter !== "" ? Number(retryAfter) : NaN;
+      if (Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
+        waitMs = Math.min(3000, Math.round(retryAfterSec * 1000));
+      }
+      await sleepMs(waitMs);
+      continue;
     }
-    throw new Error(`Google Health API error (${res.status})${detail ? `: ${detail}` : ""}`);
-  }
 
-  return res.json();
+    if (res.status === 401 || res.status === 403) {
+      let errBody = null;
+      let detail = "";
+      try {
+        errBody = await res.json();
+        detail = (errBody && errBody.error && errBody.error.message) || "";
+      } catch {
+        // ignore
+      }
+      if (res.status === 403 && isQuotaOrRateLimitError(errBody, detail)) {
+        const err = new Error(`Google Health rate limit exceeded (403)${detail ? `: ${detail}` : ""}`);
+        err.status = 403;
+        throw err;
+      }
+      clearCachedToken(storage);
+      const err = new Error(
+        res.status === 401
+          ? "Google Health session expired. Tap Sync HR to sign in again."
+          : `Google Health access denied (${res.status})${detail ? `: ${detail}` : ""}`
+      );
+      err.status = res.status;
+      err.authError = true;
+      throw err;
+    }
+
+    if (!res.ok) {
+      let detail = "";
+      try {
+        const errBody = await res.json();
+        detail = (errBody && errBody.error && errBody.error.message) || "";
+      } catch {
+        // ignore
+      }
+      const err = new Error(`Google Health API error (${res.status})${detail ? `: ${detail}` : ""}`);
+      err.status = res.status;
+      throw err;
+    }
+
+    return res.json();
+  }
 }
 
 export const googleHealthV4Adapter = {
@@ -231,7 +285,10 @@ export const googleHealthV4Adapter = {
         error: "Client ID should end with .apps.googleusercontent.com.",
       };
     }
-    const days = config.lookbackDays !== undefined && config.lookbackDays !== "" ? Number(config.lookbackDays) : 14;
+    const days =
+      config.lookbackDays !== undefined && config.lookbackDays !== null && config.lookbackDays !== ""
+        ? Number(config.lookbackDays)
+        : 14;
     if (!Number.isFinite(days) || days < 1 || days > 60) {
       return { ok: false, error: "Sync window must be between 1 and 60 days." };
     }
@@ -286,7 +343,11 @@ export const googleHealthV4Adapter = {
     }
 
     const returnedState = hashParams.get("state") || "";
-    if (expectedState && returnedState !== expectedState) {
+    const stateValid = expectedState
+      ? returnedState === expectedState
+      : OAUTH_STATE_RE.test(returnedState);
+    if (!stateValid) {
+      clearCachedToken(storage);
       return {
         ok: false,
         handled: true,
@@ -294,7 +355,33 @@ export const googleHealthV4Adapter = {
       };
     }
 
-    const expiresIn = Number(hashParams.get("expires_in") || 3600);
+    const rawScope = hashParams.get("scope");
+    if (rawScope !== null && rawScope.trim() !== "") {
+      const granted = new Set(rawScope.trim().split(/\s+/));
+      const missingScope = GOOGLE_HEALTH_SCOPES.some((sc) => !granted.has(sc));
+      if (missingScope) {
+        clearCachedToken(storage);
+        return {
+          ok: false,
+          handled: true,
+          error:
+            "Missing required Google Health permissions. Please allow both Activity & Fitness and Health Metrics, then tap Sync HR again.",
+        };
+      }
+    }
+
+    const rawExpires = hashParams.get("expires_in");
+    const parsedExpires = rawExpires !== null && rawExpires !== "" ? Number(rawExpires) : 3600;
+    if (!Number.isFinite(parsedExpires) || parsedExpires <= 0) {
+      clearCachedToken(storage);
+      return {
+        ok: false,
+        handled: true,
+        error: "Google Health returned an expired access token. Please tap Sync HR again.",
+      };
+    }
+
+    const expiresIn = Math.round(parsedExpires);
     writeCachedToken(storage, accessToken, expiresIn, nowMs);
     return {
       ok: true,
@@ -325,8 +412,12 @@ export const googleHealthV4Adapter = {
     }
     const token = cached.accessToken;
 
-    const startDay = String(startDateIso || "").trim() || defaultStartDateIso(Number(config.lookbackDays || 14));
-    const endDay = String(endDateIso || "").trim();
+    const rawStart = String(startDateIso || "").trim();
+    const startDay = ISO_DATE_RE.test(rawStart)
+      ? rawStart
+      : defaultStartDateIso(Number(config.lookbackDays || 14));
+    const rawEnd = String(endDateIso || "").trim();
+    const endDay = ISO_DATE_RE.test(rawEnd) ? rawEnd : "";
 
     // 1. Fetch exercises via civil_start_time filter (paginated)
     const exFilterParts = [`exercise.interval.civil_start_time >= "${startDay}T00:00:00"`];
@@ -337,8 +428,8 @@ export const googleHealthV4Adapter = {
 
     const rawExercises = [];
     let exPageToken = null;
-    for (let page = 0; page < 4; page++) {
-      let url = `${API_BASE}/exercise/dataPoints?pageSize=25&filter=${exFilter}`;
+    for (let page = 0; page < MAX_EXERCISE_PAGES; page++) {
+      let url = `${API_BASE}/exercise/dataPoints?pageSize=50&filter=${exFilter}`;
       if (exPageToken) url += `&pageToken=${encodeURIComponent(exPageToken)}`;
       const data = await apiGetJson(url, token, fetchImpl, storage);
       if (Array.isArray(data.dataPoints)) {
@@ -348,21 +439,27 @@ export const googleHealthV4Adapter = {
       if (!exPageToken) break;
     }
 
-    // Filter to gym workouts unless user requested all types (e.g. WALKING)
+    // Exclude passive WALKING sessions by default unless user requested all types
     const filteredExercises = rawExercises.filter((dp) => {
       const ex = (dp && dp.exercise) || {};
       const type = String(ex.exerciseType || "WORKOUT").toUpperCase();
-      return includeAllTypes || GYM_EXERCISE_TYPES.has(type);
+      return includeAllTypes || !PASSIVE_EXERCISE_TYPES.has(type);
     });
 
-    // Sort newest first so latest workouts are processed cleanly
+    // Sort newest first so latest workouts are processed and auto-matched first
     filteredExercises.sort((a, b) => {
-      const sa = String((a && a.exercise && a.exercise.interval && a.exercise.interval.startTime) || "");
-      const sb = String((b && b.exercise && b.exercise.interval && b.exercise.interval.startTime) || "");
-      return sa.localeCompare(sb);
+      const rawA = String((a && a.exercise && a.exercise.interval && a.exercise.interval.startTime) || "");
+      const rawB = String((b && b.exercise && b.exercise.interval && b.exercise.interval.startTime) || "");
+      const ta = Date.parse(rawA);
+      const tb = Date.parse(rawB);
+      if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) {
+        return tb - ta;
+      }
+      return rawB.localeCompare(rawA);
     });
 
     const sessions = [];
+    let firstWorkoutErr = null;
     for (const dp of filteredExercises) {
       const ex = dp.exercise || {};
       const iv = ex.interval || {};
@@ -373,16 +470,22 @@ export const googleHealthV4Adapter = {
       );
       const rawPoints = [];
       let hrPageToken = null;
-      for (let pg = 0; pg < 5; pg++) {
-        let hrUrl = `${API_BASE}/heart-rate/dataPoints?pageSize=2000&filter=${hrFilter}`;
-        if (hrPageToken) hrUrl += `&pageToken=${encodeURIComponent(hrPageToken)}`;
-        const hrData = await apiGetJson(hrUrl, token, fetchImpl, storage);
-        for (const p of Array.isArray(hrData.dataPoints) ? hrData.dataPoints : []) {
-          const parsed = parseHeartRatePoint(p);
-          if (parsed) rawPoints.push(parsed);
+      try {
+        for (let pg = 0; pg < MAX_HR_PAGES; pg++) {
+          let hrUrl = `${API_BASE}/heart-rate/dataPoints?pageSize=2000&filter=${hrFilter}`;
+          if (hrPageToken) hrUrl += `&pageToken=${encodeURIComponent(hrPageToken)}`;
+          const hrData = await apiGetJson(hrUrl, token, fetchImpl, storage);
+          for (const p of Array.isArray(hrData.dataPoints) ? hrData.dataPoints : []) {
+            const parsed = parseHeartRatePoint(p);
+            if (parsed) rawPoints.push(parsed);
+          }
+          hrPageToken = hrData.nextPageToken || null;
+          if (!hrPageToken) break;
         }
-        hrPageToken = hrData.nextPageToken || null;
-        if (!hrPageToken) break;
+      } catch (err) {
+        if (err && err.authError) throw err;
+        if (!firstWorkoutErr) firstWorkoutErr = err;
+        continue;
       }
 
       const ms = ex.metricsSummary || {};
@@ -394,7 +497,7 @@ export const googleHealthV4Adapter = {
           display_name: ex.displayName || "Workout",
           start_iso: iv.startTime,
           end_iso: iv.endTime,
-          utc_offset_sec: parseUtcOffsetSeconds(iv.startUtcOffset),
+          utc_offset_sec: parseUtcOffsetSeconds(iv.startUtcOffset ?? iv.endUtcOffset),
           active_kcal: ms.caloriesKcal,
           summary_avg_hr: ms.averageHeartRateBeatsPerMinute,
           sample_step_sec: DEFAULT_SAMPLE_STEP_SEC,
@@ -406,12 +509,17 @@ export const googleHealthV4Adapter = {
       sessions.push(session);
     }
 
+    if (sessions.length === 0 && firstWorkoutErr) {
+      throw firstWorkoutErr;
+    }
+
     return sessions;
   },
 };
 
-function defaultStartDateIso(daysBack) {
-  const d = new Date(Date.now() - Math.max(1, daysBack) * 24 * 3600 * 1000);
+function defaultStartDateIso(daysBack, now = new Date()) {
+  const d = new Date(now.getTime());
+  d.setDate(d.getDate() - Math.max(1, Math.round(Number(daysBack) || 14)));
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, "0");
   const day = String(d.getDate()).padStart(2, "0");
