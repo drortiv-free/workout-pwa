@@ -203,7 +203,7 @@ export const googleHealthV4Adapter = {
       key: "clientId",
       label: "Google OAuth Web Client ID",
       type: "text",
-      placeholder: "1234567890-xxxx.apps.googleusercontent.com",
+      placeholder: "<your-client-id>.apps.googleusercontent.com",
       required: true,
       autocomplete: "off",
     },

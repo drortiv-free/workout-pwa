@@ -21,6 +21,7 @@ test("public repo files contain zero personal emails, Windows user paths, sheet 
     /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/,
     /spreadsheets\/d\/[A-Za-z0-9_-]{20,}/,
     /script\.google\.com\/macros\/s\/[A-Za-z0-9_-]{20,}/,
+    /\b\d{10,}-[A-Za-z0-9]{10,}\.apps\.googleusercontent\.com\b/i,
     /[A-Za-z]:\\Users\\/i,
     /[A-Za-z]:\\GoogleDrive/i,
   ];

@@ -15,6 +15,12 @@
 </head>
 <body>
   <div id="app" class="app-shell">
+    <!-- Optional OAuth / Cross-Context Sync Banner (shown when returning from Safari sheet) -->
+    <div id="hr-auth-banner" class="hr-auth-banner hidden" role="status" aria-live="polite">
+      <div id="hr-auth-banner-text"></div>
+      <button type="button" id="hr-auth-banner-close" class="btn btn-ghost btn-xs">Dismiss</button>
+    </div>
+
     <!-- Setup / Pairing View (shown when unpaired) -->
     <main id="setup-view" class="setup-screen hidden" aria-label="Backend Setup">
       <div class="setup-card">
@@ -192,10 +198,45 @@
             <strong>iPhone Tip:</strong> Tap <em>Share → Add to Home Screen</em> for full-screen gym mode. iOS separates local storage between Chrome and the Home Screen icon — paste the Quick-Pair link to pair both in one tap.
           </div>
 
+          <div class="settings-hr-section">
+            <h3 class="settings-section-title">♥ Heart Rate Sync (Optional)</h3>
+            <p id="settings-hr-desc" class="muted-sm">Connect an external HR acquisition adapter to sync post-workout heart rate curves and auto-detect Metcon segments.</p>
+            <label class="field-label" for="hr-adapter-select">Heart Rate Source</label>
+            <select id="hr-adapter-select" class="input-control"></select>
+            <div id="hr-adapter-fields" class="provider-fields"></div>
+            <div class="settings-hr-actions">
+              <button type="button" id="settings-hr-save-btn" class="btn btn-primary btn-sm">Save HR Source</button>
+              <button type="button" id="settings-hr-sync-btn" class="btn btn-secondary btn-sm hidden">↻ Sync HR Now</button>
+              <button type="button" id="settings-hr-clear-btn" class="btn btn-ghost btn-sm hidden">Clear</button>
+            </div>
+            <div id="settings-hr-feedback" class="alert alert-info hidden"></div>
+          </div>
+
           <button type="button" id="settings-disconnect-btn" class="btn btn-danger btn-full">
             Disconnect / Switch Backend
           </button>
         </div>
+      </div>
+    </div>
+
+    <!-- HR Workout Picker Modal -->
+    <div id="hr-picker-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="hr-picker-title">
+      <div class="modal-sheet modal-tall">
+        <div class="modal-header">
+          <div>
+            <h2 id="hr-picker-title">Match Heart Rate Workout</h2>
+            <p id="hr-picker-sub" class="muted-sm">Select a workout to attach to this day</p>
+          </div>
+          <button type="button" id="hr-picker-close-btn" class="btn btn-ghost btn-sm">Done</button>
+        </div>
+        <div class="hr-picker-toolbar">
+          <label class="hr-checkbox-label">
+            <input type="checkbox" id="hr-picker-all-types">
+            <span>Show all activity types (incl. walks)</span>
+          </label>
+          <button type="button" id="hr-picker-sync-btn" class="btn btn-secondary btn-xs">↻ Sync Recent</button>
+        </div>
+        <div id="hr-picker-body" class="modal-scroll-body"></div>
       </div>
     </div>
 

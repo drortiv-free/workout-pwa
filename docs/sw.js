@@ -1,4 +1,4 @@
-const CACHE_NAME = "workout-pwa-shell-v3";
+const CACHE_NAME = "workout-pwa-shell-v4";
 const PRECACHE_ASSETS = [
   "./",
   "./index.html",
@@ -17,6 +17,11 @@ const PRECACHE_ASSETS = [
   "./src/providers/provider-registry.js",
   "./src/providers/google-sheets-gas.js",
   "./src/providers/local-demo.js",
+  "./src/hr/hr-interface.js",
+  "./src/hr/hr-registry.js",
+  "./src/hr/google-health-v4.js",
+  "./src/hr/hr-segments.js",
+  "./src/hr/hr-view.js",
 ];
 
 self.addEventListener("install", (event) => {
@@ -39,7 +44,7 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("fetch", (event) => {
   const req = event.request;
-  // NEVER intercept POST requests or cross-origin backend sync calls
+  // NEVER intercept POST requests or cross-origin backend/HR API sync calls
   if (req.method !== "GET") {
     return;
   }
@@ -48,8 +53,8 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Network-first for app shell so Home Screen PWAs pick up updates immediately when online,
-  // with instant fallback to precached assets when offline at the gym.
+  // Network-first for app shell so Chrome on iOS and Home Screen PWAs pick up updates immediately
+  // when online, with instant fallback to precached assets when offline at the gym.
   event.respondWith(
     fetch(req, { cache: "no-cache" })
       .then((res) => {
