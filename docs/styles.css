@@ -654,14 +654,14 @@ button {
 
 .day-banner-title {
   margin: 0;
-  font-size: 1.02rem;
+  font-size: 1.12rem;
   font-weight: 800;
   color: #fff;
 }
 
 .day-banner-cue {
   margin: 6px 0 0;
-  font-size: 0.86rem;
+  font-size: 0.92rem;
   color: #e2e8f0;
 }
 
@@ -747,7 +747,7 @@ button {
 
 .block-title {
   margin: 0;
-  font-size: 0.96rem;
+  font-size: 1.08rem;
   font-weight: 700;
   color: var(--text);
 }
@@ -811,7 +811,7 @@ button {
 }
 
 .ex-wave-header {
-  font-size: 0.94rem;
+  font-size: 1.06rem;
   font-weight: 700;
   color: var(--text);
   margin-bottom: 2px;
@@ -820,17 +820,18 @@ button {
 .ex-lines {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
 }
 
 .ex-line-main {
-  font-size: 0.94rem;
-  font-weight: 600;
+  font-size: 1.06rem;
+  font-weight: 700;
   color: var(--text);
 }
 
 .ex-line-bullet {
-  font-size: 0.88rem;
+  font-size: 0.98rem;
+  line-height: 1.48;
   color: var(--text-body);
   padding-left: 4px;
 }
@@ -846,8 +847,8 @@ button {
   background: var(--surface-2);
   border: 1px solid var(--border);
   border-radius: 7px;
-  padding: 3px 8px;
-  font-size: 0.82rem;
+  padding: 4px 10px;
+  font-size: 0.92rem;
   font-weight: 700;
   color: var(--text-rx);
 }
@@ -858,9 +859,32 @@ button {
   color: var(--primary-soft-text);
 }
 
-.ex-cue {
-  font-size: 0.8rem;
+.cue-toggle-btn {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.84rem;
+  font-weight: 600;
   color: var(--text-muted);
+  padding: 4px 0;
+  min-height: 28px;
+}
+
+.ex-cue {
+  font-size: 0.88rem;
+  line-height: 1.45;
+  color: var(--text-body);
+  background: var(--surface-2);
+  border-left: 3px solid var(--primary);
+  border-radius: 6px;
+  padding: 7px 10px;
+}
+
+.theme-icon-svg {
+  width: 18px;
+  height: 18px;
+  display: block;
 }
 
 /* Logging Inputs inside Exercise Row */

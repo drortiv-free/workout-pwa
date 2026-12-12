@@ -27,9 +27,12 @@ const timer = createTimerEngine();
 
 const THEME_STORAGE_KEY = "workout_pwa_theme_v1";
 
-// Ephemeral UI state (modal focus, expanded swaps, wake lock)
+const SUN_SVG = `<svg class="theme-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>`;
+const MOON_SVG = `<svg class="theme-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`;
+
+// Ephemeral UI state (modal focus, expanded cues, wake lock)
 const ui = {
-  expandedSwaps: new Set(),
+  expandedCues: new Set(),
   showHiddenOptBlocks: false,
   notesTarget: null, // { kind: "exercise"|"checkin", ... }
   notesExpanded: false,
@@ -95,6 +98,7 @@ const el = {
   settingsLastSync: document.getElementById("settings-last-sync"),
   settingsOutboxCount: document.getElementById("settings-outbox-count"),
   settingsRefreshBtn: document.getElementById("settings-refresh-btn"),
+  settingsReloadAppBtn: document.getElementById("settings-reload-app-btn"),
   settingsCopyPairBtn: document.getElementById("settings-copy-pair-btn"),
   settingsFeedback: document.getElementById("settings-feedback"),
   settingsDisconnectBtn: document.getElementById("settings-disconnect-btn"),
@@ -142,8 +146,8 @@ function applyTheme(theme) {
     metaTheme.setAttribute("content", mode === "light" ? "#f1f5f9" : "#0b1120");
   }
   if (el.btnThemeToggle) {
-    // Sun icon in dark mode (tap to switch to light); Moon icon in light mode (tap to switch to dark)
-    el.btnThemeToggle.textContent = mode === "light" ? "☾" : "☀";
+    // Crisp monochrome white Sun SVG in dark mode; monochrome Moon SVG in light mode
+    el.btnThemeToggle.innerHTML = mode === "light" ? MOON_SVG : SUN_SVG;
     el.btnThemeToggle.setAttribute(
       "aria-label",
       mode === "light" ? "Switch to dark theme" : "Switch to light theme"
@@ -387,8 +391,6 @@ function renderBlockCard(weekObj, dayObj, blk, meta, logsByKey, { altMode }) {
   const bLog = logsByKey[bKey];
   const isDone = Boolean(bLog && bLog.done === true);
   const isOpt = String(blk.tag || "CORE").toUpperCase() === "OPT";
-  const swapId = `${weekObj.week}|${dayObj.day_key}|${blk.block_key}`;
-  const swapOpen = altMode || ui.expandedSwaps.has(swapId);
   const formatLabel =
     blk.format && blk.format !== "straight_sets" && blk.format !== "notes_block"
       ? blk.format.replace("_", " ").toUpperCase()
@@ -400,7 +402,6 @@ function renderBlockCard(weekObj, dayObj, blk, meta, logsByKey, { altMode }) {
     .join("");
 
   const swapLabelRaw = (meta.alt_mode && meta.alt_mode.short_label) || "Alt";
-  const swapToggleLabel = /swap$/i.test(swapLabelRaw) ? swapLabelRaw : `${swapLabelRaw} swap`;
 
   return `
     <article class="block-card ${isDone ? "is-done" : ""}" data-block-key="${esc(blk.block_key)}">
@@ -424,12 +425,8 @@ function renderBlockCard(weekObj, dayObj, blk, meta, logsByKey, { altMode }) {
       </div>
       <div class="block-body">
         ${
-          blk.alt_swap
-            ? swapOpen
-              ? `<div class="alt-swap-box"><strong>${esc(swapLabelRaw)}:</strong> ${esc(blk.alt_swap)}</div>`
-              : `<button type="button" class="alt-swap-toggle" data-action="toggle-swap" data-swap-id="${esc(
-                  swapId
-                )}">Show ${esc(swapToggleLabel)} ▾</button>`
+          altMode && blk.alt_swap
+            ? `<div class="alt-swap-box"><strong>${esc(swapLabelRaw)}:</strong> ${esc(blk.alt_swap)}</div>`
             : ""
         }
         ${itemsHtml}
@@ -488,10 +485,22 @@ function renderExerciseControls(weekObj, dayObj, blk, item, meta, logsByKey, { c
   // On wave items, show the shared Notes trigger only on the first row (mirrors visual Col J wave merge)
   const showNotesBtn = !compactWave || item.wave_is_first;
   const hideNumericInputs = blk.format === "notes_block";
+  const cueId = `${weekObj.week}|${dayObj.day_key}|${blk.block_key}|${item.row_idx}`;
+  const cueOpen = ui.expandedCues.has(cueId);
+  const cueHtml = item.cues
+    ? `<button
+        type="button"
+        class="cue-toggle-btn"
+        data-action="toggle-cue"
+        data-cue-id="${esc(cueId)}"
+        aria-expanded="${cueOpen}"
+      >${cueOpen ? "Hide details ▴" : "Details ▾"}</button>
+      ${cueOpen ? `<div class="ex-cue">${esc(item.cues)}</div>` : ""}`
+    : "";
 
   return `
     <div class="ex-rx-row">${rxPills.join("")}</div>
-    ${item.cues && !compactWave ? `<div class="ex-cue">${esc(item.cues)}</div>` : ""}
+    ${cueHtml}
     ${
       hideNumericInputs
         ? ""
@@ -1019,10 +1028,10 @@ el.dayContent.addEventListener("click", async (ev) => {
       }),
       { immediate: true }
     );
-  } else if (action === "toggle-swap") {
-    const sid = target.dataset.swapId;
-    if (ui.expandedSwaps.has(sid)) ui.expandedSwaps.delete(sid);
-    else ui.expandedSwaps.add(sid);
+  } else if (action === "toggle-cue") {
+    const cid = target.dataset.cueId;
+    if (ui.expandedCues.has(cid)) ui.expandedCues.delete(cid);
+    else ui.expandedCues.add(cid);
     render(store.getState());
   } else if (action === "reveal-opt") {
     ui.showHiddenOptBlocks = true;
@@ -1269,6 +1278,27 @@ el.settingsRefreshBtn.addEventListener("click", async () => {
   el.settingsFeedback.classList.remove("hidden");
 });
 
+if (el.settingsReloadAppBtn) {
+  el.settingsReloadAppBtn.addEventListener("click", async () => {
+    el.settingsReloadAppBtn.disabled = true;
+    el.settingsReloadAppBtn.textContent = "Checking for update…";
+    try {
+      await store.flushOutbox();
+      if ("caches" in window) {
+        const names = await caches.keys();
+        await Promise.all(names.map((n) => caches.delete(n)));
+      }
+      if ("serviceWorker" in navigator) {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(regs.map((r) => r.update()));
+      }
+    } catch {
+      // Proceed to reload regardless
+    }
+    window.location.reload();
+  });
+}
+
 el.settingsCopyPairBtn.addEventListener("click", async () => {
   const url = store.buildQuickPairUrl(window.location.href);
   if (!url) return;
@@ -1348,9 +1378,20 @@ async function init() {
     store.refresh();
   }
 
-  // Register Service Worker for offline shell caching
+  // Register Service Worker for offline shell caching & auto-activate updates cleanly
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("./sw.js").catch(() => {});
+    let reloading = false;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (reloading) return;
+      reloading = true;
+      window.location.reload();
+    });
+    navigator.serviceWorker
+      .register("./sw.js")
+      .then((reg) => {
+        reg.update().catch(() => {});
+      })
+      .catch(() => {});
   }
 }
 

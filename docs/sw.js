@@ -1,4 +1,4 @@
-const CACHE_NAME = "workout-pwa-shell-v2";
+const CACHE_NAME = "workout-pwa-shell-v3";
 const PRECACHE_ASSETS = [
   "./",
   "./index.html",
@@ -48,20 +48,17 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Cache-first for static app shell assets with background cache refresh
+  // Network-first for app shell so Home Screen PWAs pick up updates immediately when online,
+  // with instant fallback to precached assets when offline at the gym.
   event.respondWith(
-    caches.match(req).then((cached) => {
-      const networkFetch = fetch(req)
-        .then((res) => {
-          if (res && res.status === 200 && res.type === "basic") {
-            const copy = res.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
-          }
-          return res;
-        })
-        .catch(() => cached);
-
-      return cached || networkFetch;
-    })
+    fetch(req, { cache: "no-cache" })
+      .then((res) => {
+        if (res && res.status === 200 && res.type === "basic") {
+          const copy = res.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+        }
+        return res;
+      })
+      .catch(() => caches.match(req))
   );
 });
