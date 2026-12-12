@@ -150,9 +150,10 @@ export function computeZonesFromSamples(samples, sampleStepSec, hrZones) {
 }
 
 /**
- * Compute 1-minute heart-rate recovery (BPM drop 60s after the highest 30s sustained peak
- * that has at least 45 seconds of subsequent measured HR data).
- * Returns positive integer BPM drop (or null if unmeasurable).
+ * Compute 1-minute heart-rate recovery (HRR-1m): the largest 60-second BPM drop
+ * following any near-peak 30s effort window (within 10 bpm of the session's highest 30s window,
+ * and >= 115 bpm) that has at least 45 seconds of subsequent measured HR data.
+ * This reliably captures true post-Metcon recovery even when peak HR occurs 1-2 min before finish.
  */
 export function computeHrRecovery1m(binnedSamples, sampleStepSec = DEFAULT_SAMPLE_STEP_SEC) {
   const arr = Array.isArray(binnedSamples) ? binnedSamples : [];
@@ -163,10 +164,8 @@ export function computeHrRecovery1m(binnedSamples, sampleStepSec = DEFAULT_SAMPL
 
   if (arr.length <= winBins + minFollowOffset) return null;
 
-  let bestPeakAvg = -1;
-  let bestPeakEndIdx = -1;
-
-  // Consider peaks that leave at least 45s after the peak window to measure recovery
+  const winAvgs = [];
+  let maxWinAvg = -1;
   for (let i = 0; i <= arr.length - winBins - minFollowOffset; i++) {
     let sum = 0;
     let cnt = 0;
@@ -179,27 +178,39 @@ export function computeHrRecovery1m(binnedSamples, sampleStepSec = DEFAULT_SAMPL
     }
     if (cnt === 0) continue;
     const avg = sum / cnt;
-    if (avg >= bestPeakAvg) {
-      bestPeakAvg = avg;
-      bestPeakEndIdx = i + winBins - 1;
+    winAvgs.push({ endIdx: i + winBins - 1, avg });
+    if (avg > maxWinAvg) maxWinAvg = avg;
+  }
+
+  if (maxWinAvg < 115) return null;
+
+  const nearPeakFloor = Math.max(115, maxWinAvg - 10);
+  let bestDrop = null;
+
+  for (const w of winAvgs) {
+    if (w.avg < nearPeakFloor) continue;
+    const targetIdx = Math.min(arr.length - 1, w.endIdx + dropOffset);
+    const recVals = [];
+    for (
+      let k = Math.max(w.endIdx + minFollowOffset, targetIdx - 1);
+      k <= Math.min(arr.length - 1, targetIdx + 1);
+      k++
+    ) {
+      const v = arr[k];
+      if (v !== null && v !== undefined && Number.isFinite(Number(v)) && Number(v) > 0) {
+        recVals.push(Number(v));
+      }
+    }
+    if (!recVals.length) continue;
+    const recAvg = recVals.reduce((a, b) => a + b, 0) / recVals.length;
+    const drop = Math.round(w.avg - recAvg);
+    if (bestDrop === null || drop > bestDrop) {
+      bestDrop = drop;
     }
   }
 
-  if (bestPeakEndIdx < 0 || bestPeakAvg < 110) return null;
-
-  const targetIdx = Math.min(arr.length - 1, bestPeakEndIdx + dropOffset);
-  // Look in a tiny +-1 bin window around +60s for a valid reading
-  const recVals = [];
-  for (let k = Math.max(bestPeakEndIdx + minFollowOffset, targetIdx - 1); k <= Math.min(arr.length - 1, targetIdx + 1); k++) {
-    const v = arr[k];
-    if (v !== null && v !== undefined && Number.isFinite(Number(v)) && Number(v) > 0) {
-      recVals.push(Number(v));
-    }
-  }
-  if (!recVals.length) return null;
-  const recAvg = recVals.reduce((a, b) => a + b, 0) / recVals.length;
-  const drop = Math.round(bestPeakAvg - recAvg);
-  return drop >= 0 ? drop : 0;
+  if (bestDrop === null) return null;
+  return bestDrop >= 0 ? bestDrop : 0;
 }
 
 /**

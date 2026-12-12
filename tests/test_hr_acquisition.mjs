@@ -104,6 +104,15 @@ test("normalizeHeartRateSession sorts reverse-chronological ~5s points, bins to 
   assert.equal(session.hr_recovery_1m, 30);
   assert.equal(session.zones_sec.z5, 60); // 160 >= 90% of 176 (158)
   assert.equal(computeHrRecovery1m([120, 125]), null); // too short
+
+  // Peak mid-metcon (170), finish 1 min later at 165, then recover to 135 over next 60s -> HRR-1m = 30 bpm
+  const rampCurve = [
+    150, 155, 170, 170, // mid-metcon peak
+    166, 166, 165, 165, // final working minute
+    152, 144, 138, 135, 135, // post-metcon recovery
+  ];
+  const hrr = computeHrRecovery1m(rampCurve, 15);
+  assert.ok(hrr >= 26 && hrr <= 32, `Expected post-metcon HRR ~30 bpm, got ${hrr}`);
 });
 
 test("google-health-v4 OAuth URL uses health-only scopes without prompt=consent and completes callback cleanly", () => {
