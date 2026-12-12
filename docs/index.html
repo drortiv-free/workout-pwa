@@ -3,6 +3,8 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; connect-src 'self' https://script.google.com https://script.googleusercontent.com https://oauth2.googleapis.com https://health.googleapis.com; img-src 'self' data:; style-src 'self' 'unsafe-inline'; base-uri 'self'; form-action 'self'">
   <title>Workout Coach PWA</title>
   <meta name="description" content="Offline-first, bring-your-own-backend mobile workout viewer and logger.">
   <meta name="theme-color" content="#0b1120">
@@ -67,12 +69,12 @@
             <select id="week-select" class="week-select" aria-label="Select week"></select>
           </div>
           <div class="top-actions">
-            <button type="button" id="sync-pill" class="sync-pill sync-synced" title="Tap to sync / refresh">
+            <button type="button" id="sync-pill" class="sync-pill sync-synced" title="Tap to sync / refresh" aria-live="polite">
               <span class="sync-dot"></span>
               <span id="sync-label">Synced</span>
             </button>
             <button type="button" id="btn-benchmarks" class="icon-btn hidden" aria-label="Benchmarks percentage chart" title="Benchmarks">%</button>
-            <button type="button" id="btn-timer-toggle" class="icon-btn" aria-label="Workout timer" title="Timer">⏱</button>
+            <button type="button" id="btn-timer-toggle" class="icon-btn" aria-label="Workout timer" aria-controls="timer-drawer" aria-expanded="false" title="Timer">⏱</button>
             <button type="button" id="btn-theme-toggle" class="icon-btn" aria-label="Switch to light theme" title="Light / Dark theme"></button>
             <button type="button" id="btn-settings" class="icon-btn" aria-label="Settings" title="Settings">⚙</button>
           </div>
@@ -94,10 +96,10 @@
       <!-- Collapsible Built-In Timer Drawer -->
       <section id="timer-drawer" class="timer-drawer hidden" aria-label="Workout timer">
         <div class="timer-top">
-          <div class="timer-modes" role="tablist">
-            <button type="button" class="timer-mode-btn active" data-timer-mode="rest">Rest</button>
-            <button type="button" class="timer-mode-btn" data-timer-mode="emom">EMOM</button>
-            <button type="button" class="timer-mode-btn" data-timer-mode="amrap">AMRAP</button>
+          <div class="timer-modes" role="tablist" aria-label="Timer mode">
+            <button type="button" class="timer-mode-btn active" role="tab" aria-selected="true" data-timer-mode="rest">Rest</button>
+            <button type="button" class="timer-mode-btn" role="tab" aria-selected="false" data-timer-mode="emom">EMOM</button>
+            <button type="button" class="timer-mode-btn" role="tab" aria-selected="false" data-timer-mode="amrap">AMRAP</button>
           </div>
           <button type="button" id="timer-wakelock" class="chip-sm" aria-pressed="false" title="Keep screen awake">☀ Wake</button>
         </div>
@@ -105,7 +107,7 @@
         <div id="timer-presets" class="timer-presets"></div>
 
         <div class="timer-readout-wrap">
-          <div id="timer-readout" class="timer-readout">01:30</div>
+          <div id="timer-readout" class="timer-readout" role="timer" aria-live="off">01:30</div>
           <div id="timer-sub" class="timer-sub">Ready</div>
         </div>
 
@@ -117,7 +119,7 @@
       </section>
 
       <!-- Active Day Content -->
-      <main id="day-content" class="day-content" aria-live="polite"></main>
+      <main id="day-content" class="day-content"></main>
     </div>
 
     <!-- Half-Screen Multi-Line Notes Modal -->
@@ -129,13 +131,14 @@
             <p id="notes-modal-sub" class="muted-sm"></p>
           </div>
           <div class="modal-header-actions">
-            <button type="button" id="notes-expand-btn" class="btn btn-ghost btn-sm" aria-pressed="false" title="Toggle full height">⤢</button>
+            <button type="button" id="notes-expand-btn" class="btn btn-ghost btn-sm" aria-pressed="false" aria-label="Toggle full height" title="Toggle full height">⤢</button>
             <button type="button" id="notes-cancel-btn" class="btn btn-ghost btn-sm">Close</button>
           </div>
         </div>
 
         <div id="notes-quick-tags" class="quick-tags hidden"></div>
 
+        <label for="notes-textarea" class="visually-hidden">Notes text</label>
         <textarea
           id="notes-textarea"
           class="notes-textarea"
@@ -192,7 +195,7 @@
             Copy Quick-Pair Link (Chrome ↔ Home Screen)
           </button>
 
-          <div id="settings-feedback" class="alert alert-info hidden"></div>
+          <div id="settings-feedback" class="alert alert-info hidden" role="status" aria-live="polite"></div>
 
           <div class="ios-tip-box">
             <strong>iPhone Tip:</strong> Tap <em>Share → Add to Home Screen</em> for full-screen gym mode. iOS separates local storage between Chrome and the Home Screen icon — paste the Quick-Pair link to pair both in one tap.
@@ -209,7 +212,7 @@
               <button type="button" id="settings-hr-sync-btn" class="btn btn-secondary btn-sm hidden">↻ Sync HR Now</button>
               <button type="button" id="settings-hr-clear-btn" class="btn btn-ghost btn-sm hidden">Clear</button>
             </div>
-            <div id="settings-hr-feedback" class="alert alert-info hidden"></div>
+            <div id="settings-hr-feedback" class="alert alert-info hidden" role="status" aria-live="polite"></div>
           </div>
 
           <button type="button" id="settings-disconnect-btn" class="btn btn-danger btn-full">
@@ -230,7 +233,7 @@
           <button type="button" id="hr-picker-close-btn" class="btn btn-ghost btn-sm">Done</button>
         </div>
         <div class="hr-picker-toolbar">
-          <label class="hr-checkbox-label">
+          <label class="hr-checkbox-label" for="hr-picker-all-types">
             <input type="checkbox" id="hr-picker-all-types">
             <span>Show all activity types (incl. walks)</span>
           </label>
@@ -238,6 +241,11 @@
         </div>
         <div id="hr-picker-body" class="modal-scroll-body"></div>
       </div>
+    </div>
+
+    <!-- Deferred Service Worker Update Banner -->
+    <div id="update-banner" class="update-banner hidden" role="status" aria-live="polite">
+      <button type="button" id="update-banner-btn" class="update-banner-btn">Update ready — tap to reload</button>
     </div>
 
     <!-- Subtle Toast Banner -->

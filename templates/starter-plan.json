@@ -8,6 +8,7 @@
     "available_weeks": [1],
     "unit": "kg",
     "effort_label": "RPE",
+    "hr_zones": { "hr_max": 180 },
     "alt_mode": {
       "enabled": true,
       "label": "Light / Joint-Friendly",
@@ -190,7 +191,7 @@
           "weekdays": [],
           "banner": "DAY 2 — Upper Strength & Structural Balance",
           "cue": "Keep push/pull balance strong and control every eccentric.",
-          "express_tip": "Express (40m): Drop Block 3 [OPT].",
+          "express_tip": "Express (40m): Drop Block 2 [OPT].",
           "quick_tags": ["Paused Reps", "Tempo Clean"],
           "blocks": [
             {

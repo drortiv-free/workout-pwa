@@ -11,9 +11,9 @@ import {
 
 const CHECKIN_SCHEMA = {
   metrics: [
-    { key: "l4_l5", label: "L4-L5", min: 0, max: 10, amber_at: 3, red_at: 5 },
-    { key: "r_sh", label: "R-Sh", min: 0, max: 10, amber_at: 3, red_at: 5 },
-    { key: "r_sh_nerve", label: "Rest Nerve", min: 0, max: 10, amber_at: 3, red_at: 5 },
+    { key: "metric_a", label: "Metric A", min: 0, max: 10, amber_at: 3, red_at: 5 },
+    { key: "metric_b", label: "Metric B", min: 0, max: 10, amber_at: 3, red_at: 5 },
+    { key: "metric_c", label: "Metric C", min: 0, max: 10, amber_at: 3, red_at: 5 },
   ],
 };
 
@@ -22,22 +22,22 @@ test("buildCheckinLogRecord preserves blank metrics as omitted (UNKNOWN), never 
     week: 1,
     dayKey: "sunday",
     dayStatus: "done",
-    metrics: { l4_l5: 1, r_sh: "", r_sh_nerve: null },
+    metrics: { metric_a: 1, metric_b: "", metric_c: null },
     feeling: 4,
     notes: "Line 1\nLine 2\nLine 3",
   });
 
-  assert.deepEqual(rec.metrics, { l4_l5: 1 });
-  assert.equal("r_sh" in rec.metrics, false);
-  assert.equal("r_sh_nerve" in rec.metrics, false);
+  assert.deepEqual(rec.metrics, { metric_a: 1 });
+  assert.equal("metric_b" in rec.metrics, false);
+  assert.equal("metric_c" in rec.metrics, false);
   assert.equal(rec.notes, "Line 1\nLine 2\nLine 3");
 });
 
 test("computeReadinessBadge follows GREEN / AMBER / RED / UNKNOWN contract", () => {
   assert.equal(computeReadinessBadge({}, CHECKIN_SCHEMA).level, "unknown");
-  assert.equal(computeReadinessBadge({ l4_l5: 2, r_sh: 0 }, CHECKIN_SCHEMA).level, "green");
-  assert.equal(computeReadinessBadge({ l4_l5: 2, r_sh_nerve: 3 }, CHECKIN_SCHEMA).level, "amber");
-  assert.equal(computeReadinessBadge({ l4_l5: 5, r_sh: 1 }, CHECKIN_SCHEMA).level, "red");
+  assert.equal(computeReadinessBadge({ metric_a: 2, metric_b: 0 }, CHECKIN_SCHEMA).level, "green");
+  assert.equal(computeReadinessBadge({ metric_a: 2, metric_c: 3 }, CHECKIN_SCHEMA).level, "amber");
+  assert.equal(computeReadinessBadge({ metric_a: 5, metric_b: 1 }, CHECKIN_SCHEMA).level, "red");
 });
 
 test("buildExerciseLogRecord preserves multi-line notes verbatim", () => {
@@ -73,4 +73,21 @@ test("appendQuickTag appends tags cleanly without duplicates", () => {
   assert.equal(n, "Axial: M | OH: L");
   n = appendQuickTag("Snatch up to 62kg\n", "Branch C");
   assert.equal(n, "Snatch up to 62kg\nBranch C");
+});
+
+test("appendQuickTag dedupes on whole tokens, not substrings", () => {
+  // "OH" must still be added when only "OHP" is present
+  assert.equal(appendQuickTag("OHP", "OH"), "OHP | OH");
+  assert.equal(appendQuickTag("Strict OHP felt fine", "OH"), "Strict OHP felt fine | OH");
+  // ...but a true whole-token repeat is skipped, whatever the separator
+  assert.equal(appendQuickTag("OHP | OH", "OH"), "OHP | OH");
+  assert.equal(appendQuickTag("OH\nnext line", "OH"), "OH\nnext line");
+  assert.equal(appendQuickTag("warm-up done, OH", "OH"), "warm-up done, OH");
+  // multi-word tags dedupe as one phrase; partial-word prefixes never count
+  assert.equal(appendQuickTag("Paused Reps | Tempo", "Paused Reps"), "Paused Reps | Tempo");
+  assert.equal(appendQuickTag("Pause Reps", "Paused Reps"), "Pause Reps | Paused Reps");
+  assert.equal(appendQuickTag("Tempo Cleanish", "Tempo Clean"), "Tempo Cleanish | Tempo Clean");
+  // regex metacharacters in tags are treated literally
+  assert.equal(appendQuickTag("Axial: M (x2)", "Axial: M (x2)"), "Axial: M (x2)");
+  assert.equal(appendQuickTag("Axial: MM", "Axial: M"), "Axial: MM | Axial: M");
 });

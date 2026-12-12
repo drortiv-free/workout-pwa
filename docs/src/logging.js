@@ -192,12 +192,21 @@ export function extractTargetFillValue(targetLoad) {
 
 /**
  * Append a quick-tag token cleanly into multi-line session notes without duplicating.
+ * Dedupe matches whole tokens only: the tag must be bounded by start/end of notes or a
+ * separator (whitespace, `|`, `,`, `;`), so "OH" is still appended when only "OHP" exists.
  */
+export function hasQuickTagToken(currentNotes, tagText) {
+  const tag = String(tagText || "").trim();
+  if (!tag) return false;
+  const escaped = tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?:^|[\\s|,;])${escaped}(?=$|[\\s|,;])`).test(String(currentNotes || ""));
+}
+
 export function appendQuickTag(currentNotes, tagText) {
   const tag = String(tagText || "").trim();
   if (!tag) return String(currentNotes || "");
   const cur = String(currentNotes || "");
-  if (cur.includes(tag)) return cur;
+  if (hasQuickTagToken(cur, tag)) return cur;
   if (!cur.trim()) return tag;
   const sep = cur.endsWith("\n") || cur.endsWith(" ") ? "" : " | ";
   return cur + sep + tag;

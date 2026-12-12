@@ -1,4 +1,5 @@
-const CACHE_NAME = "workout-pwa-shell-v4";
+const CACHE_NAME = "workout-pwa-shell-v5";
+const NETWORK_TIMEOUT_MS = 1800;
 const PRECACHE_ASSETS = [
   "./",
   "./index.html",
@@ -28,7 +29,8 @@ self.addEventListener("install", (event) => {
   event.waitUntil(
     caches
       .open(CACHE_NAME)
-      .then((cache) => cache.addAll(PRECACHE_ASSETS))
+      // cache:"reload" bypasses the browser HTTP cache so a stale GitHub Pages copy is never precached
+      .then((cache) => cache.addAll(PRECACHE_ASSETS.map((u) => new Request(u, { cache: "reload" }))))
       .then(() => self.skipWaiting())
   );
 });
@@ -42,6 +44,49 @@ self.addEventListener("activate", (event) => {
   );
 });
 
+async function cacheFallback(req) {
+  const hit = await caches.match(req, { ignoreSearch: true });
+  if (hit) return hit;
+  if (req.mode === "navigate") {
+    const shell = (await caches.match("./index.html")) || (await caches.match("./"));
+    if (shell) return shell;
+  }
+  return null;
+}
+
+async function networkFirst(req) {
+  let timeoutId = null;
+  const network = fetch(req, { cache: "no-cache" }).then((res) => {
+    if (res && res.status === 200 && res.type === "basic") {
+      const copy = res.clone();
+      caches
+        .open(CACHE_NAME)
+        .then((cache) => cache.put(req, copy))
+        .catch(() => {});
+    }
+    return res;
+  });
+  network.catch(() => {}); // avoid unhandled rejection when the timeout wins and cache answers
+  const timeout = new Promise((resolve) => {
+    timeoutId = setTimeout(() => resolve("timeout"), NETWORK_TIMEOUT_MS);
+  });
+
+  try {
+    const winner = await Promise.race([network, timeout]);
+    if (winner !== "timeout") return winner;
+    // Lie-fi at the gym: serve the cached shell now, keep the network fetch updating the cache.
+    const cached = await cacheFallback(req);
+    if (cached) return cached;
+    return await network;
+  } catch {
+    const cached = await cacheFallback(req);
+    if (cached) return cached;
+    return Response.error();
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
 self.addEventListener("fetch", (event) => {
   const req = event.request;
   // NEVER intercept POST requests or cross-origin backend/HR API sync calls
@@ -53,17 +98,7 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Network-first for app shell so Chrome on iOS and Home Screen PWAs pick up updates immediately
-  // when online, with instant fallback to precached assets when offline at the gym.
-  event.respondWith(
-    fetch(req, { cache: "no-cache" })
-      .then((res) => {
-        if (res && res.status === 200 && res.type === "basic") {
-          const copy = res.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
-        }
-        return res;
-      })
-      .catch(() => caches.match(req))
-  );
+  // Network-first (raced against a short timeout) so Chrome on iOS and Home Screen PWAs pick up updates
+  // immediately when online, with fast fallback to precached assets when offline or on flaky gym Wi-Fi.
+  event.respondWith(networkFirst(req).catch(() => Response.error()));
 });

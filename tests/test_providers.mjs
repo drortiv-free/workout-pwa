@@ -147,3 +147,61 @@ test("google-sheets-gas pushHr sends action push_hr with sessions", async () => 
   assert.equal(bodySent.sessions.length, 1);
   assert.equal(res.synced, 1);
 });
+
+test("google-sheets-gas maps unknown_action, busy, timeout AbortError, and returns mergedSessions", async () => {
+  const cfg = { scriptUrl: "https://script.google.com/macros/s/test/exec", pin: "4829" };
+
+  // unknown_action on push_hr instructs user to redeploy Code.gs (New version)
+  await assert.rejects(
+    () =>
+      googleSheetsGasProvider.pushHr(cfg, [{ hr_workout_id: "gh:1" }], async () => ({
+        text: async () => JSON.stringify({ ok: false, error: "unknown_action" }),
+      })),
+    /Update & redeploy Code\.gs \(New version\)/
+  );
+
+  // busy error carries retryable: true
+  await assert.rejects(
+    () =>
+      googleSheetsGasProvider.push(cfg, [{ log_key: "k1" }], async () => ({
+        text: async () => JSON.stringify({ ok: false, error: "busy", retryable: true }),
+      })),
+    (err) => err.code === "busy" && err.retryable === true
+  );
+
+  // AbortController timeout aborts hung fetch cleanly
+  await assert.rejects(
+    () =>
+      googleSheetsGasProvider.pull(
+        cfg,
+        (_url, opts) =>
+          new Promise((_resolve, reject) => {
+            assert.ok(opts.signal instanceof AbortSignal);
+            opts.signal.addEventListener("abort", () => {
+              const e = new Error("Aborted");
+              e.name = "AbortError";
+              reject(e);
+            });
+          }),
+        { timeoutMs: 15 }
+      ),
+    /timed out/i
+  );
+
+  // pushHr surfaces merged_sessions from server response
+  const res = await googleSheetsGasProvider.pushHr(
+    cfg,
+    [{ hr_workout_id: "gh:1" }],
+    async () => ({
+      text: async () =>
+        JSON.stringify({
+          ok: true,
+          synced: 1,
+          merged_sessions: [{ hr_workout_id: "gh:1", link_status: "manual", linked_week: 2, linked_day_key: "thu" }],
+          serverTime: "2026-12-12T12:10:00Z",
+        }),
+    })
+  );
+  assert.equal(res.mergedSessions.length, 1);
+  assert.equal(res.mergedSessions[0].link_status, "manual");
+});

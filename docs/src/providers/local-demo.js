@@ -3,10 +3,21 @@ import { normalizeHeartRateSession } from "../hr/hr-interface.js";
 import { detectWorkoutSegments } from "../hr/hr-segments.js";
 
 /**
+ * Local calendar date (YYYY-MM-DD) for `now`. Inlined (not imported from store.js) to avoid an
+ * import cycle; toISOString() would give the UTC date, which is wrong near local midnight.
+ */
+export function localDemoDateIso(now = new Date()) {
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+/**
  * Build a deterministic, zero-PII 60-minute synthetic HR session for Day 1 demo preview:
  * 0-8m warm-up, 8-38m strength/WL waves with rests, 38-50m 12-min Metcon plateau, 50-60m cooldown.
  */
-function buildDemoHrSessions(bundle) {
+function buildDemoHrSessions(bundle, now = new Date()) {
   const samples = [];
   for (let i = 0; i < 240; i++) {
     const min = i / 4;
@@ -29,7 +40,7 @@ function buildDemoHrSessions(bundle) {
     samples.push(bpm);
   }
 
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const todayIso = localDemoDateIso(now);
   const hrZones = (bundle && bundle.meta && bundle.meta.hr_zones) || { hr_max: 180 };
   const base = normalizeHeartRateSession(
     {

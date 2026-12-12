@@ -9,6 +9,11 @@ import {
   shouldShowAltToggle,
   shouldShowExpressToggle,
 } from "../docs/src/day-view.js";
+import { localDemoDateIso, localDemoProvider } from "../docs/src/providers/local-demo.js";
+import fs from "node:fs";
+import { fileURLToPath } from "node:url";
+
+const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
 
 const WEEKDAY_WEEK = {
   week: 1,
@@ -96,4 +101,81 @@ test("groupBlockItems consolidates wave steps under one wave group", () => {
   assert.equal(groups[0].type, "wave");
   assert.equal(groups[0].items.length, 2);
   assert.equal(groups[1].type, "single");
+});
+
+test("resolveDefaultDayKey prefers an exact single-weekday slot over a flexible slot covering today", () => {
+  // 2026-12-09 is a Wednesday (day 3)
+  const week = {
+    week: 2,
+    days: [
+      { day_key: "flex_tue_wed", weekdays: [2, 3], blocks: [{ block_key: "1", tag: "CORE" }] },
+      { day_key: "exact_wed", weekdays: [3], blocks: [{ block_key: "1", tag: "CORE" }] },
+    ],
+  };
+  assert.equal(resolveDefaultDayKey(week, {}, null, new Date("2026-12-09T09:00:00")), "exact_wed");
+  // Tuesday has no exact slot -> flexible slot
+  assert.equal(resolveDefaultDayKey(week, {}, null, new Date("2026-12-08T09:00:00")), "flex_tue_wed");
+});
+
+test("resolveDefaultDayKey skips a flexible slot already completed and opens the next incomplete one", () => {
+  const week = {
+    week: 1,
+    days: [
+      { day_key: "slot_a", weekdays: [2, 3], blocks: [{ block_key: "1", tag: "CORE" }, { block_key: "2", tag: "OPT" }] },
+      { day_key: "slot_b", weekdays: [3, 4], blocks: [{ block_key: "1", tag: "CORE" }] },
+      { day_key: "slot_c", weekdays: [5, 6], blocks: [{ block_key: "1", tag: "CORE" }] },
+    ],
+  };
+  const wed = new Date("2026-12-09T09:00:00");
+  assert.equal(resolveDefaultDayKey(week, {}, null, wed), "slot_a");
+
+  // slot_a's CORE block was finished on Tuesday -> Wednesday opens slot_b (OPT doesn't matter)
+  const logs = { "W1|slot_a|block|1": { done: true } };
+  assert.equal(resolveDefaultDayKey(week, logs, null, wed), "slot_b");
+
+  // Both flexible slots covering Wednesday complete -> fall back to the first slot covering today
+  const allDone = { ...logs, "W1|slot_b|block|1": { done: true } };
+  assert.equal(resolveDefaultDayKey(week, allDone, null, wed), "slot_a");
+
+  // A same-day manual override still wins
+  assert.equal(
+    resolveDefaultDayKey(week, logs, { dateIso: "2026-12-09", dayKey: "slot_c" }, wed),
+    "slot_c"
+  );
+
+  // logsByKey is optional / tolerant of null
+  assert.equal(resolveDefaultDayKey(week, undefined, null, wed), "slot_a");
+  assert.equal(resolveDefaultDayKey(week, null, null, wed), "slot_a");
+});
+
+test("local-demo stamps the LOCAL calendar date, not the UTC date", async () => {
+  // Built with the local-time constructor, so these are local midnight-edge instants in any TZ
+  assert.equal(localDemoDateIso(new Date(2026, 11, 12, 0, 15)), "2026-12-12");
+  assert.equal(localDemoDateIso(new Date(2026, 11, 12, 23, 45)), "2026-12-12");
+  assert.equal(localDemoDateIso(new Date(2026, 0, 5, 12, 0)), "2026-01-05");
+
+  const raw = JSON.parse(fs.readFileSync(`${REPO_ROOT}templates/starter-plan.json`, "utf8"));
+  const before = localDemoDateIso(new Date());
+  const res = await localDemoProvider.pull({ inlineBundle: raw });
+  const after = localDemoDateIso(new Date());
+  assert.ok([before, after].includes(res.hrSessions[0].date_iso));
+});
+
+test("starter-plan copies are byte-identical, declare hr_zones, and express tips name real OPT blocks", () => {
+  const tpl = fs.readFileSync(`${REPO_ROOT}templates/starter-plan.json`);
+  const docs = fs.readFileSync(`${REPO_ROOT}docs/starter-plan.json`);
+  assert.ok(tpl.equals(docs), "templates/ and docs/ starter-plan.json must stay byte-identical");
+
+  const plan = JSON.parse(tpl.toString("utf8"));
+  assert.deepEqual(plan.meta.hr_zones, { hr_max: 180 });
+  for (const wk of plan.weeks) {
+    for (const day of wk.days) {
+      const tip = String(day.express_tip || "");
+      for (const m of tip.matchAll(/Block (\d+) \[OPT\]/g)) {
+        const blk = day.blocks.find((b) => String(b.block_key) === m[1]);
+        assert.ok(blk, `${day.day_key}: express tip references missing Block ${m[1]}`);
+        assert.equal(String(blk.tag).toUpperCase(), "OPT", `${day.day_key}: Block ${m[1]} is not OPT`);
+      }
+    }
+  }
 });

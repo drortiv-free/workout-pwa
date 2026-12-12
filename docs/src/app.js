@@ -30,6 +30,9 @@ const timer = createTimerEngine();
 
 const THEME_STORAGE_KEY = "workout_pwa_theme_v1";
 const HR_AUTH_PENDING_KEY = "workout_pwa_hr_auth_pending_v1";
+const HR_AUTH_PENDING_TTL_MS = 10 * 60 * 1000;
+const ISOLATED_OAUTH_STATE_RE = /^ghv4:[0-9a-f]{24}$/;
+const MAX_CHECKIN_CHIPS = 20;
 const FOREGROUND_REFRESH_COOLDOWN_MS = 30_000;
 
 const SUN_SVG = `<svg class="theme-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>`;
@@ -50,7 +53,9 @@ const ui = {
   hrSyncBusy: false,
   hrAdjustOpen: false,
   hrAdjustDraft: null, // { sessionId, startMin, endMin, linkedBlockKey }
+  hrChartCache: null, // { key, model }
   hrPickerShowAll: false,
+  lastModalTrigger: null,
   lastForegroundRefreshAt: 0,
   swReg: null,
 };
@@ -135,6 +140,9 @@ const el = {
   hrPickerSyncBtn: document.getElementById("hr-picker-sync-btn"),
   hrPickerBody: document.getElementById("hr-picker-body"),
 
+  updateBanner: document.getElementById("update-banner"),
+  updateBannerBtn: document.getElementById("update-banner-btn"),
+
   toast: document.getElementById("toast"),
 };
 
@@ -152,6 +160,90 @@ function showToast(msg, durationMs = 2400) {
   el.toast.classList.remove("hidden");
   clearTimeout(ui.toastTimer);
   ui.toastTimer = setTimeout(() => el.toast.classList.add("hidden"), durationMs);
+}
+
+function getPendingCount(state = store.getState()) {
+  if (typeof store.getPendingCount === "function") {
+    return store.getPendingCount();
+  }
+  return (
+    Object.keys((state && state.outbox) || {}).length +
+    Object.keys((state && state.hrOutbox) || {}).length
+  );
+}
+
+function renderSyncPill(state) {
+  const pendingCount = getPendingCount(state);
+  el.syncPill.className = "sync-pill";
+  if (state.providerId === "local-demo") {
+    el.syncPill.classList.add("sync-synced");
+    el.syncLabel.textContent = "Demo";
+    el.syncPill.title = "Offline Demo mode";
+  } else if (state.syncState === "saving") {
+    el.syncPill.classList.add("sync-saving");
+    el.syncLabel.textContent = "Saving…";
+    el.syncPill.title = "Syncing with backend…";
+  } else if (state.syncError || state.syncState === "error") {
+    el.syncPill.classList.add("sync-error");
+    el.syncLabel.textContent = "Sync Error";
+    el.syncPill.title = state.syncError || "Sync error — tap to retry";
+  } else if (pendingCount > 0) {
+    el.syncPill.classList.add("sync-pending");
+    el.syncLabel.textContent = `Pending (${pendingCount})`;
+    el.syncPill.title = `${pendingCount} unsynced change${pendingCount === 1 ? "" : "s"} — tap to sync`;
+  } else {
+    el.syncPill.classList.add("sync-synced");
+    el.syncLabel.textContent = "Synced";
+    el.syncPill.title = "Tap to sync / refresh";
+  }
+}
+
+function isModalOpen(modalEl) {
+  return Boolean(modalEl && !modalEl.classList.contains("hidden"));
+}
+
+function isAnyModalOpen() {
+  return [el.notesModal, el.benchmarksModal, el.settingsModal, el.hrPickerModal].some(isModalOpen);
+}
+
+function isTimerRunning() {
+  try {
+    return Boolean(timer.getSnapshot().running);
+  } catch {
+    return false;
+  }
+}
+
+function rememberModalTrigger() {
+  if (document.activeElement && document.activeElement !== document.body) {
+    ui.lastModalTrigger = document.activeElement;
+  }
+}
+
+function restoreModalTrigger() {
+  const trigger = ui.lastModalTrigger;
+  ui.lastModalTrigger = null;
+  if (trigger && trigger.isConnected && typeof trigger.focus === "function") {
+    try {
+      trigger.focus({ preventScroll: true });
+    } catch {
+      // ignore focus errors
+    }
+  }
+}
+
+function closeModal(modalEl) {
+  if (!modalEl || modalEl.classList.contains("hidden")) return;
+  modalEl.classList.add("hidden");
+  restoreModalTrigger();
+}
+
+function showUpdateReadyBanner() {
+  if (el.updateBanner) {
+    el.updateBanner.classList.remove("hidden");
+  } else {
+    showToast("Update ready — tap Check for Update in Settings to reload", 5000);
+  }
 }
 
 /* ---------------- Theme (Dark / Light) ---------------- */
@@ -304,32 +396,14 @@ function render(state) {
   el.weekSelect.innerHTML = sortedWeeks
     .map(
       (w) =>
-        `<option value="${w.week}" ${Number(w.week) === Number(weekObj.week) ? "selected" : ""}>W${esc(
+        `<option value="${esc(w.week)}" ${Number(w.week) === Number(weekObj.week) ? "selected" : ""}>W${esc(
           w.week
         )}</option>`
     )
     .join("");
 
   // Sync status pill (counts both workout log outbox and HR outbox)
-  const pendingCount =
-    Object.keys(state.outbox || {}).length + Object.keys(state.hrOutbox || {}).length;
-  el.syncPill.className = "sync-pill";
-  if (state.providerId === "local-demo") {
-    el.syncPill.classList.add("sync-synced");
-    el.syncLabel.textContent = "Demo";
-  } else if (state.syncState === "saving") {
-    el.syncPill.classList.add("sync-saving");
-    el.syncLabel.textContent = "Saving…";
-  } else if (pendingCount > 0) {
-    el.syncPill.classList.add("sync-pending");
-    el.syncLabel.textContent = `Pending (${pendingCount})`;
-  } else if (state.syncState === "error") {
-    el.syncPill.classList.add("sync-error");
-    el.syncLabel.textContent = "Sync Error";
-  } else {
-    el.syncPill.classList.add("sync-synced");
-    el.syncLabel.textContent = "Synced";
-  }
+  renderSyncPill(state);
 
   // Benchmarks button visibility
   el.btnBenchmarks.classList.toggle("hidden", !bundle.benchmarks || bundle.benchmarks.length === 0);
@@ -339,8 +413,10 @@ function render(state) {
     .map((d) => {
       const active = d.day_key === dayObj.day_key;
       const done = isDayCoreComplete(weekObj.week, d, logsByKey);
-      return `<button type="button" class="day-pill ${active ? "active" : ""}" data-day-key="${esc(d.day_key)}">
-        ${done ? '<span class="day-dot" aria-label="Completed"></span>' : ""}
+      return `<button type="button" class="day-pill ${active ? "active" : ""}" data-day-key="${esc(d.day_key)}"${
+        active ? ' aria-current="page"' : ""
+      }>
+        ${done ? '<span class="day-dot" role="img" aria-label="Completed"></span>' : ""}
         <span>${esc(d.short_label || d.label)}</span>
       </button>`;
     })
@@ -445,7 +521,7 @@ function renderBlockCard(weekObj, dayObj, blk, meta, logsByKey, { altMode }) {
   const isOpt = String(blk.tag || "CORE").toUpperCase() === "OPT";
   const formatLabel =
     blk.format && blk.format !== "straight_sets" && blk.format !== "notes_block"
-      ? blk.format.replace("_", " ").toUpperCase()
+      ? String(blk.format).replaceAll("_", " ").toUpperCase()
       : "";
 
   const groups = groupBlockItems(blk.items || []);
@@ -528,7 +604,7 @@ function renderExerciseControls(weekObj, dayObj, blk, item, meta, logsByKey, { c
     rxPills.push(`<span class="rx-pill">${esc(item.reps)}</span>`);
   }
   if (item.target_load) {
-    rxPills.push(`<span class="rx-pill rx-pill-target">${esc(item.target_load)}${/^\d/.test(item.target_load) ? " " + esc(meta.unit) : ""}</span>`);
+    rxPills.push(`<span class="rx-pill rx-pill-target">${esc(item.target_load)}${/^\d/.test(String(item.target_load)) ? " " + esc(meta.unit) : ""}</span>`);
   }
   if (item.target_effort) {
     rxPills.push(`<span class="rx-pill">${esc(meta.effort_label)} ${esc(item.target_effort)}</span>`);
@@ -550,6 +626,10 @@ function renderExerciseControls(weekObj, dayObj, blk, item, meta, logsByKey, { c
       ${cueOpen ? `<div class="ex-cue">${esc(item.cues)}</div>` : ""}`
     : "";
 
+  const domRowKey = `${weekObj.week}-${dayObj.day_key}-${blk.block_key}-${item.row_idx}`.replace(/[^a-zA-Z0-9_-]/g, "_");
+  const loadInputId = `log-load-${domRowKey}`;
+  const effortInputId = `log-effort-${domRowKey}`;
+
   return `
     <div class="ex-rx-row">${rxPills.join("")}</div>
     ${cueHtml}
@@ -558,27 +638,29 @@ function renderExerciseControls(weekObj, dayObj, blk, item, meta, logsByKey, { c
         ? ""
         : `<div class="log-inputs-row">
       <div class="mini-field">
-        <label>Actual ${esc(meta.unit)}</label>
+        <label for="${esc(loadInputId)}">Actual ${esc(meta.unit)}</label>
         <input
+          id="${esc(loadInputId)}"
           type="text"
           inputmode="decimal"
           class="mini-input"
           data-log-field="actual_load"
           data-block-key="${esc(blk.block_key)}"
-          data-row-idx="${item.row_idx}"
+          data-row-idx="${esc(item.row_idx)}"
           placeholder="${esc(item.target_load || meta.unit)}"
           value="${esc(exLog.actual_load || "")}"
         />
       </div>
       <div class="mini-field">
-        <label>${esc(meta.effort_label)}</label>
+        <label for="${esc(effortInputId)}">${esc(meta.effort_label)}</label>
         <input
+          id="${esc(effortInputId)}"
           type="text"
           inputmode="decimal"
           class="mini-input"
           data-log-field="actual_effort"
           data-block-key="${esc(blk.block_key)}"
-          data-row-idx="${item.row_idx}"
+          data-row-idx="${esc(item.row_idx)}"
           placeholder="${esc(item.target_effort || meta.effort_label)}"
           value="${esc(exLog.actual_effort || "")}"
         />
@@ -587,7 +669,7 @@ function renderExerciseControls(weekObj, dayObj, blk, item, meta, logsByKey, { c
         fillVal
           ? `<button type="button" class="fill-target-btn" data-action="fill-target" data-block-key="${esc(
               blk.block_key
-            )}" data-row-idx="${item.row_idx}" data-fill-val="${esc(fillVal)}">= ${esc(fillVal)}</button>`
+            )}" data-row-idx="${esc(item.row_idx)}" data-fill-val="${esc(fillVal)}">= ${esc(fillVal)}</button>`
           : `<div></div>`
       }
     </div>`
@@ -599,7 +681,7 @@ function renderExerciseControls(weekObj, dayObj, blk, item, meta, logsByKey, { c
             class="notes-trigger-btn ${hasNotes ? "has-notes" : ""}"
             data-action="open-ex-notes"
             data-block-key="${esc(blk.block_key)}"
-            data-row-idx="${item.row_idx}"
+            data-row-idx="${esc(item.row_idx)}"
           >${hasNotes ? esc(exLog.notes) : "✎ Tap to write results / multi-line notes..."}</button>`
         : ""
     }
@@ -620,15 +702,19 @@ function renderCheckinCard(weekObj, dayObj, meta, logsByKey) {
         class="status-pill ${cLog.day_status === st ? "selected" : ""}"
         data-action="checkin-status"
         data-status="${esc(st)}"
-      >${esc(st.replace("_", " "))}</button>`
+        aria-pressed="${cLog.day_status === st}"
+      >${esc(String(st).replaceAll("_", " "))}</button>`
     )
     .join("");
 
   const metricsHtml = (schema.metrics || [])
     .map((m) => {
       const curVal = cLog.metrics && cLog.metrics[m.key] !== undefined ? Number(cLog.metrics[m.key]) : null;
+      const minVal = Number.isFinite(Number(m.min)) ? Math.trunc(Number(m.min)) : 0;
+      const rawMaxVal = Number.isFinite(Number(m.max)) ? Math.trunc(Number(m.max)) : minVal + 5;
+      const maxVal = Math.min(rawMaxVal, minVal + MAX_CHECKIN_CHIPS - 1);
       const chips = [];
-      for (let v = Number(m.min); v <= Number(m.max); v++) {
+      for (let v = minVal; v <= maxVal; v++) {
         let selCls = "";
         if (curVal === v) {
           if (m.red_at !== undefined && v >= Number(m.red_at)) selCls = "selected-red";
@@ -639,15 +725,15 @@ function renderCheckinCard(weekObj, dayObj, meta, logsByKey) {
         chips.push(
           `<button type="button" class="score-chip ${selCls}" data-action="checkin-metric" data-metric-key="${esc(
             m.key
-          )}" data-score="${v}">${v}</button>`
+          )}" data-score="${esc(v)}" aria-pressed="${curVal === v}">${esc(v)}</button>`
         );
       }
-      const gridCls = Number(m.max) - Number(m.min) <= 5 ? "metric-chips metric-chips-5" : "metric-chips";
+      const gridCls = maxVal - minVal <= 5 ? "metric-chips metric-chips-5" : "metric-chips";
       return `
         <div>
           <div class="checkin-section-label">
-            <span>${esc(m.label)} (${m.min}–${m.max})</span>
-            <span>${curVal !== null ? `${curVal}/${m.max}` : "Unlogged"}</span>
+            <span>${esc(m.label)} (${esc(m.min)}–${esc(m.max)})</span>
+            <span>${curVal !== null ? `${esc(curVal)}/${esc(m.max)}` : "Unlogged"}</span>
           </div>
           <div class="${gridCls}">${chips.join("")}</div>
         </div>
@@ -659,17 +745,24 @@ function renderCheckinCard(weekObj, dayObj, meta, logsByKey) {
   if (schema.feeling) {
     const fDef = schema.feeling;
     const fVal = cLog.feeling !== null && cLog.feeling !== undefined ? Number(cLog.feeling) : null;
+    const fMinLabel = fDef.min !== undefined && fDef.min !== null && fDef.min !== "" ? fDef.min : 1;
+    const fMaxLabel = fDef.max !== undefined && fDef.max !== null && fDef.max !== "" ? fDef.max : 5;
+    const fMin = Number.isFinite(Number(fMinLabel)) ? Math.trunc(Number(fMinLabel)) : 1;
+    const fRawMax = Number.isFinite(Number(fMaxLabel)) ? Math.trunc(Number(fMaxLabel)) : fMin + 4;
+    const fMax = Math.min(fRawMax, fMin + MAX_CHECKIN_CHIPS - 1);
     const fChips = [];
-    for (let v = Number(fDef.min || 1); v <= Number(fDef.max || 5); v++) {
+    for (let v = fMin; v <= fMax; v++) {
       fChips.push(
-        `<button type="button" class="score-chip ${fVal === v ? "selected-primary" : ""}" data-action="checkin-feeling" data-score="${v}">${v}</button>`
+        `<button type="button" class="score-chip ${fVal === v ? "selected-primary" : ""}" data-action="checkin-feeling" data-score="${esc(
+          v
+        )}" aria-pressed="${fVal === v}">${esc(v)}</button>`
       );
     }
     feelingHtml = `
       <div>
         <div class="checkin-section-label">
-          <span>${esc(fDef.label || "Feeling")} (${fDef.min || 1}–${fDef.max || 5})</span>
-          <span>${fVal !== null ? `${fVal}/${fDef.max || 5}` : "Unlogged"}</span>
+          <span>${esc(fDef.label || "Feeling")} (${esc(fMinLabel)}–${esc(fMaxLabel)})</span>
+          <span>${fVal !== null ? `${esc(fVal)}/${esc(fMaxLabel)}` : "Unlogged"}</span>
         </div>
         <div class="metric-chips metric-chips-5">${fChips.join("")}</div>
       </div>
@@ -712,6 +805,7 @@ function renderCheckinCard(weekObj, dayObj, meta, logsByKey) {
 /* ---------------- Notes Modal (Half-Screen + Synchronous iOS Keyboard + VisualViewport) ---------------- */
 
 function openNotesModal(target) {
+  rememberModalTrigger();
   ui.notesTarget = target;
   ui.notesExpanded = false;
   el.notesSheet.classList.remove("is-expanded");
@@ -756,15 +850,28 @@ function closeNotesModal() {
   el.notesModal.style.top = "";
   el.notesSheet.style.height = "";
   el.notesSheet.classList.remove("is-expanded");
+  restoreModalTrigger();
+}
+
+function dismissNotesModal() {
+  if (ui.notesTarget && el.notesTextarea.value !== (ui.notesTarget.initialText || "")) {
+    persistNotesDraft(false);
+  }
+  closeNotesModal();
+  render(store.getState());
 }
 
 function persistNotesDraft(immediate = false) {
   if (!ui.notesTarget) return;
   const state = store.getState();
-  const weekObj = getActiveWeekObj(state);
+  const weekObj =
+    ui.notesTarget.week !== undefined && state.bundle && Array.isArray(state.bundle.weeks)
+      ? state.bundle.weeks.find((w) => Number(w.week) === Number(ui.notesTarget.week))
+      : getActiveWeekObj(state);
   if (!weekObj) return;
-  const activeDayKey = resolveDefaultDayKey(weekObj, state.logsByKey, state.dayOverride);
-  const dayObj = weekObj.days.find((d) => d.day_key === activeDayKey);
+  const targetDayKey =
+    ui.notesTarget.dayKey || resolveDefaultDayKey(weekObj, state.logsByKey, state.dayOverride);
+  const dayObj = weekObj.days.find((d) => d.day_key === targetDayKey);
   if (!dayObj) return;
 
   const text = el.notesTextarea.value;
@@ -833,6 +940,7 @@ function syncNotesViewportHeight() {
 /* ---------------- Benchmarks Modal ---------------- */
 
 function renderBenchmarksModal() {
+  rememberModalTrigger();
   const state = store.getState();
   const benches = (state.bundle && state.bundle.benchmarks) || [];
   el.benchmarksBody.innerHTML = benches
@@ -842,7 +950,7 @@ function renderBenchmarksModal() {
         ? `<div class="bench-grid">${pcts
             .map(
               (p) =>
-                `<div class="bench-cell"><span class="bench-pct">${p.pct}%</span><span class="bench-val">${esc(
+                `<div class="bench-cell"><span class="bench-pct">${esc(p.pct)}%</span><span class="bench-val">${esc(
                   p.label
                 )}</span></div>`
             )
@@ -857,7 +965,7 @@ function renderBenchmarksModal() {
             }</span>
           </div>
           <div class="muted-sm">${esc(b.category)}${b.confidence ? ` · ${esc(b.confidence)}` : ""}${
-            b.round_step ? ` · ${b.round_step} ${esc(b.unit)} step` : ""
+            b.round_step ? ` · ${esc(b.round_step)} ${esc(b.unit)} step` : ""
           }</div>
           ${grid}
         </div>
@@ -875,8 +983,7 @@ function renderSettingsMeta(state) {
   el.settingsLastSync.textContent = state.lastSyncedAt
     ? new Date(state.lastSyncedAt).toLocaleString()
     : "Not synced yet";
-  const pendingTotal =
-    Object.keys(state.outbox || {}).length + Object.keys(state.hrOutbox || {}).length;
+  const pendingTotal = getPendingCount(state);
   el.settingsOutboxCount.textContent = String(pendingTotal);
   el.settingsCopyPairBtn.classList.toggle("hidden", state.providerId === "local-demo");
   renderSettingsHrSection(state);
@@ -954,6 +1061,9 @@ function buildWeekDaysLookup(bundle) {
 function openHrPickerModal() {
   const ctx = getCurrentContext();
   if (!ctx || !el.hrPickerModal) return;
+  if (el.hrPickerModal.classList.contains("hidden")) {
+    rememberModalTrigger();
+  }
   const { state, weekObj, dayObj } = ctx;
   el.hrPickerTitle.textContent = `Match HR — ${dayObj.short_label || dayObj.label}`;
   el.hrPickerSub.textContent = `${weekObj.label} · pick a synced workout to attach`;
@@ -1008,18 +1118,30 @@ async function triggerHrSync({ includeAllTypes = false } = {}) {
   ui.hrSyncBusy = true;
   render(store.getState());
   try {
-    const hrZones = (state.bundle && state.bundle.meta && state.bundle.meta.hr_zones) || null;
-    const fetched = await adapter.fetchWorkouts(state.hrConfig, {
+    if (state.providerId && state.providerId !== "local-demo") {
+      await store.refresh().catch(() => {});
+    }
+    const latestState = store.getState();
+    const hrConfig = latestState.hrConfig || state.hrConfig;
+    const hrZones = (latestState.bundle && latestState.bundle.meta && latestState.bundle.meta.hr_zones) || null;
+    const fetched = await adapter.fetchWorkouts(hrConfig, {
       includeAllTypes: Boolean(includeAllTypes),
       hrZones,
     });
     const updated = store.upsertLocalHrSessions(fetched, { immediate: false });
-    await store.flushOutbox();
-    showToast(
-      updated.length
-        ? `Synced ${updated.length} HR workout${updated.length === 1 ? "" : "s"}!`
-        : "No new HR workouts in lookback window"
-    );
+    const flushRes = await store.flushOutbox();
+    if (flushRes && flushRes.ok === false) {
+      showToast(
+        flushRes.error || "HR fetched locally, but Sheet sync failed — will retry",
+        4200
+      );
+    } else {
+      showToast(
+        updated.length
+          ? `Synced ${updated.length} HR workout${updated.length === 1 ? "" : "s"}!`
+          : "No new HR workouts in lookback window"
+      );
+    }
     if (el.hrPickerModal && !el.hrPickerModal.classList.contains("hidden")) {
       openHrPickerModal();
     }
@@ -1036,14 +1158,30 @@ async function triggerHrSync({ includeAllTypes = false } = {}) {
   }
 }
 
-async function handleHrOAuthCallbackOnBoot() {
+function readValidPendingHrAuth() {
+  try {
+    const raw = localStorage.getItem(HR_AUTH_PENDING_KEY);
+    if (!raw) return null;
+    localStorage.removeItem(HR_AUTH_PENDING_KEY);
+    const parsed = JSON.parse(raw);
+    const createdAt = Number(parsed && parsed.createdAt);
+    if (!parsed || !Number.isFinite(createdAt) || Date.now() - createdAt > HR_AUTH_PENDING_TTL_MS) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function prepareHrOAuthCallbackOnBoot() {
   const fullHref = window.location.href;
   const hasOAuthHash =
     window.location.hash &&
     (window.location.hash.includes("access_token=") || window.location.hash.includes("error="));
   const hasOAuthQueryErr = window.location.search && window.location.search.includes("error=");
   if (!hasOAuthHash && !hasOAuthQueryErr) {
-    return false;
+    return null;
   }
 
   // Immediately scrub access_token / error fragment from browser history
@@ -1051,36 +1189,34 @@ async function handleHrOAuthCallbackOnBoot() {
     window.history.replaceState(null, "", window.location.pathname);
   }
 
-  let pending = null;
-  try {
-    const raw = localStorage.getItem(HR_AUTH_PENDING_KEY);
-    if (raw) {
-      pending = JSON.parse(raw);
-      localStorage.removeItem(HR_AUTH_PENDING_KEY);
-    }
-  } catch {
-    pending = null;
-  }
-
+  const pending = readValidPendingHrAuth();
   const state = store.getState();
   const adapterId = (pending && pending.adapterId) || state.hrProviderId || getDefaultHrAdapterId();
   const adapter = getHrAdapter(adapterId);
-  if (!adapter) return false;
+  if (!adapter) return null;
 
   const isIsolatedSheet = !pending;
   const expectedState = pending && pending.state ? pending.state : null;
   const authRes = adapter.completeAuthFromUrl(fullHref, expectedState);
-  if (!authRes.handled) return false;
+  if (!authRes.handled) return null;
 
   if (!authRes.ok) {
+    adapter.clearSession();
     showHrAuthBanner(authRes.error || "Heart-rate sign-in failed.");
-    return true;
+    return { handled: true, run: null };
   }
 
-  // Validate state prefix when landing inside an isolated iOS SFSafariViewController sheet
-  if (isIsolatedSheet && !String(authRes.state || "").startsWith("ghv4:")) {
+  // Validate state strictly (both isolated iOS SFSafariViewController sheet and same-context pending)
+  const returnedState = String(authRes.state || "");
+  if (isIsolatedSheet && !ISOLATED_OAUTH_STATE_RE.test(returnedState)) {
+    adapter.clearSession();
     showHrAuthBanner("Unexpected OAuth state. Please tap Sync HR again from the app.");
-    return true;
+    return { handled: true, run: null };
+  }
+  if (!isIsolatedSheet && expectedState && returnedState !== expectedState) {
+    adapter.clearSession();
+    showHrAuthBanner("OAuth state mismatch. Please tap Sync HR again from the app.");
+    return { handled: true, run: null };
   }
 
   // If this context is unpaired (e.g. Safari sheet hasn't been quick-paired yet), guide user cleanly
@@ -1088,34 +1224,77 @@ async function handleHrOAuthCallbackOnBoot() {
     showHrAuthBanner(
       "Google Health signed in inside Safari sheet. Paste your Quick-Pair Link in Safari once so Home Screen HR sync saves straight to your Sheet—or run Sync HR in Chrome on iOS and tap Refresh in your Home Screen app."
     );
-    return true;
+    return { handled: true, run: null };
   }
 
-  // Complete HR fetch + push straight to Google Sheet
+  return {
+    handled: true,
+    run: () => handleHrOAuthCallbackOnBoot({ adapter, authRes, pending, isIsolatedSheet }),
+  };
+}
+
+async function handleHrOAuthCallbackOnBoot({ adapter, authRes, pending, isIsolatedSheet }) {
+  const initialState = store.getState();
+  // Complete HR fetch + push straight to Google Sheet (runs after first render)
   ui.hrSyncBusy = true;
-  render(store.getState());
+  render(initialState);
   try {
-    const hrZones = (state.bundle && state.bundle.meta && state.bundle.meta.hr_zones) || null;
-    const fetched = await adapter.fetchWorkouts(state.hrConfig, {
+    if (initialState.providerId && initialState.providerId !== "local-demo") {
+      await store.refresh().catch(() => {});
+    }
+    const latestState = store.getState();
+    const hrConfig = latestState.hrConfig || initialState.hrConfig;
+    const hrZones = (latestState.bundle && latestState.bundle.meta && latestState.bundle.meta.hr_zones) || null;
+    const fetchOpts = {
       includeAllTypes: Boolean(pending && pending.includeAllTypes),
       hrZones,
-    });
+    };
+    if (authRes && authRes.token) {
+      fetchOpts.accessToken = authRes.token;
+    }
+    const fetched = await adapter.fetchWorkouts(hrConfig, fetchOpts);
     const updated = store.upsertLocalHrSessions(fetched, { immediate: false });
-    await store.flushOutbox();
-    if (isIsolatedSheet) {
+    const flushRes = await store.flushOutbox();
+    if (flushRes && flushRes.ok === false) {
       showHrAuthBanner(
-        `Synced ${updated.length} HR workout${updated.length === 1 ? "" : "s"} to your Sheet! Tap Done above to return to your Home Screen app.`
+        flushRes.error ||
+          "HR fetched locally, but could not save to your Sheet yet. Check your Apps Script deployment or PIN and retry."
+      );
+    } else if (isIsolatedSheet) {
+      showHrAuthBanner(
+        updated.length
+          ? `Synced ${updated.length} HR workout${updated.length === 1 ? "" : "s"} to your Sheet! Tap Done above to return to your Home Screen app.`
+          : "No new HR workouts found in lookback window. Tap Done above to return to your Home Screen app."
       );
     } else {
-      showToast(`Synced ${updated.length} HR workout${updated.length === 1 ? "" : "s"}!`);
+      showToast(
+        updated.length
+          ? `Synced ${updated.length} HR workout${updated.length === 1 ? "" : "s"}!`
+          : "No new HR workouts in lookback window"
+      );
     }
   } catch (err) {
+    if (err && (err.authError || err.authRequired)) {
+      adapter.clearSession();
+    }
     showHrAuthBanner(err && err.message ? err.message : "Could not fetch Google Health workouts.");
   } finally {
     ui.hrSyncBusy = false;
     render(store.getState());
   }
-  return true;
+}
+
+function getCachedHrChartModel(session, hrZones) {
+  const zonesKey = hrZones
+    ? `${hrZones.hr_max ?? ""}|${hrZones.hr_rest ?? ""}|${hrZones.z1_max ?? ""}|${hrZones.z2_max ?? ""}|${hrZones.z3_max ?? ""}|${hrZones.z4_max ?? ""}`
+    : "";
+  const cacheKey = `${session.hr_workout_id}|${session.updated_at || ""}|${zonesKey}`;
+  if (ui.hrChartCache && ui.hrChartCache.key === cacheKey) {
+    return ui.hrChartCache.model;
+  }
+  const model = buildHrChartModel(session, hrZones);
+  ui.hrChartCache = { key: cacheKey, model };
+  return model;
 }
 
 function updateHrChartScrub(chartWrap, clientX) {
@@ -1134,7 +1313,8 @@ function updateHrChartScrub(chartWrap, clientX) {
   if (!rect.width) return;
 
   const hrZones = (state.bundle && state.bundle.meta && state.bundle.meta.hr_zones) || null;
-  const model = buildHrChartModel(session, hrZones);
+  const model = getCachedHrChartModel(session, hrZones);
+  if (!model || !model.plotW) return;
   const svgX = ((clientX - rect.left) / rect.width) * model.width;
   const ratio = (svgX - model.pad.left) / model.plotW;
   const pt = model.sampleAtRatio(ratio);
@@ -1161,7 +1341,9 @@ function renderTimerPresets() {
   const mode = timer.getMode();
   const cur = timer.getPreset();
   document.querySelectorAll(".timer-mode-btn").forEach((b) => {
-    b.classList.toggle("active", b.dataset.timerMode === mode);
+    const active = b.dataset.timerMode === mode;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-selected", String(active));
   });
   el.timerPresets.innerHTML = (TIMER_PRESETS[mode] || [])
     .map(
@@ -1171,6 +1353,13 @@ function renderTimerPresets() {
         )}">${esc(p.label)}</button>`
     )
     .join("");
+}
+
+function stopTimerTicker() {
+  if (ui.timerInterval) {
+    clearInterval(ui.timerInterval);
+    ui.timerInterval = null;
+  }
 }
 
 function tickTimerUi() {
@@ -1186,6 +1375,9 @@ function tickTimerUi() {
   if (snap.finished && !ui.lastTimerFinished) {
     playToneBurst(3, 980);
     if (navigator.vibrate) navigator.vibrate([150, 80, 150]);
+  }
+  if (snap.finished || !snap.running) {
+    stopTimerTicker();
   }
   ui.lastTimerRound = snap.currentRound;
   ui.lastTimerFinished = snap.finished;
@@ -1264,9 +1456,9 @@ el.syncPill.addEventListener("click", async () => {
 });
 
 el.btnBenchmarks.addEventListener("click", renderBenchmarksModal);
-el.benchCloseBtn.addEventListener("click", () => el.benchmarksModal.classList.add("hidden"));
+el.benchCloseBtn.addEventListener("click", () => closeModal(el.benchmarksModal));
 el.benchmarksModal.addEventListener("click", (ev) => {
-  if (ev.target === el.benchmarksModal) el.benchmarksModal.classList.add("hidden");
+  if (ev.target === el.benchmarksModal) closeModal(el.benchmarksModal);
 });
 
 if (el.btnThemeToggle) {
@@ -1277,23 +1469,31 @@ if (el.btnThemeToggle) {
 }
 
 el.btnTimerToggle.addEventListener("click", () => {
-  const opening = el.timerDrawer.classList.toggle("hidden");
-  el.btnTimerToggle.classList.toggle("active", !opening);
-  if (!opening) {
+  const isNowHidden = el.timerDrawer.classList.toggle("hidden");
+  el.btnTimerToggle.classList.toggle("active", !isNowHidden);
+  el.btnTimerToggle.setAttribute("aria-expanded", String(!isNowHidden));
+  if (!isNowHidden) {
     renderTimerPresets();
     tickTimerUi();
-    ensureTimerTicker();
+    if (timer.getSnapshot().running) {
+      ensureTimerTicker();
+    }
+  } else {
+    stopTimerTicker();
   }
 });
 
 el.timerCloseBtn.addEventListener("click", () => {
   el.timerDrawer.classList.add("hidden");
   el.btnTimerToggle.classList.remove("active");
+  el.btnTimerToggle.setAttribute("aria-expanded", "false");
+  stopTimerTicker();
 });
 
 document.querySelectorAll(".timer-mode-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
     timer.setMode(btn.dataset.timerMode);
+    stopTimerTicker();
     ui.lastTimerRound = null;
     ui.lastTimerFinished = false;
     renderTimerPresets();
@@ -1305,6 +1505,7 @@ el.timerPresets.addEventListener("click", (ev) => {
   const btn = ev.target.closest("[data-preset-id]");
   if (!btn) return;
   timer.setPreset(btn.dataset.presetId);
+  stopTimerTicker();
   ui.lastTimerRound = null;
   ui.lastTimerFinished = false;
   renderTimerPresets();
@@ -1314,8 +1515,10 @@ el.timerPresets.addEventListener("click", (ev) => {
 el.timerStartBtn.addEventListener("click", () => {
   unlockAudio();
   const snap = timer.getSnapshot();
-  if (snap.running) timer.pause();
-  else {
+  if (snap.running) {
+    timer.pause();
+    stopTimerTicker();
+  } else {
     ui.lastTimerFinished = false;
     timer.start();
     ensureTimerTicker();
@@ -1325,6 +1528,7 @@ el.timerStartBtn.addEventListener("click", () => {
 
 el.timerResetBtn.addEventListener("click", () => {
   timer.reset();
+  stopTimerTicker();
   ui.lastTimerRound = null;
   ui.lastTimerFinished = false;
   tickTimerUi();
@@ -1405,6 +1609,8 @@ el.dayContent.addEventListener("click", async (ev) => {
     const prev = state.logsByKey[exerciseLogKey(weekObj.week, dayObj.day_key, blkKey, rowIdx)] || {};
     openNotesModal({
       kind: "exercise",
+      week: weekObj.week,
+      dayKey: dayObj.day_key,
       blockKey: blkKey,
       rowIdx,
       title: item.display_title || item.exercise,
@@ -1416,6 +1622,8 @@ el.dayContent.addEventListener("click", async (ev) => {
     const prev = state.logsByKey[checkinLogKey(weekObj.week, dayObj.day_key)] || {};
     openNotesModal({
       kind: "checkin",
+      week: weekObj.week,
+      dayKey: dayObj.day_key,
       title: `Session Notes — ${dayObj.short_label || dayObj.label}`,
       subtitle: weekObj.label,
       initialText: prev.notes || "",
@@ -1484,7 +1692,11 @@ el.dayContent.addEventListener("click", async (ev) => {
     );
   } else if (action === "sync-checkin-now") {
     const res = await store.flushOutbox();
-    showToast(res.ok ? "Check-in saved & synced!" : "Saved locally — will retry when online");
+    showToast(
+      res && res.ok && res.pendingLeft === 0
+        ? "Check-in saved & synced!"
+        : "Saved locally — will retry when online"
+    );
   } else if (action === "hr-sync-now") {
     await triggerHrSync({ includeAllTypes: false });
   } else if (action === "hr-open-picker") {
@@ -1570,6 +1782,13 @@ el.dayContent.addEventListener("click", async (ev) => {
 el.dayContent.addEventListener("pointerdown", (ev) => {
   const wrap = ev.target.closest(".hr-chart-wrap");
   if (!wrap) return;
+  if (typeof wrap.setPointerCapture === "function") {
+    try {
+      wrap.setPointerCapture(ev.pointerId);
+    } catch {
+      // ignore synthetic or unsupported pointer capture
+    }
+  }
   updateHrChartScrub(wrap, ev.clientX);
 });
 
@@ -1579,6 +1798,32 @@ el.dayContent.addEventListener("pointermove", (ev) => {
   if (!wrap) return;
   updateHrChartScrub(wrap, ev.clientX);
 });
+
+function releaseHrScrubCapture(ev) {
+  const wrap = ev.target && typeof ev.target.closest === "function" ? ev.target.closest(".hr-chart-wrap") : null;
+  if (wrap && typeof wrap.releasePointerCapture === "function") {
+    try {
+      if (typeof wrap.hasPointerCapture !== "function" || wrap.hasPointerCapture(ev.pointerId)) {
+        wrap.releasePointerCapture(ev.pointerId);
+      }
+    } catch {
+      // ignore
+    }
+  }
+}
+
+el.dayContent.addEventListener("pointerup", releaseHrScrubCapture);
+el.dayContent.addEventListener("pointercancel", releaseHrScrubCapture);
+
+let suppressNextRender = false;
+function runWithoutRender(fn) {
+  suppressNextRender = true;
+  try {
+    return fn();
+  } finally {
+    suppressNextRender = false;
+  }
+}
 
 // Exercise numeric input changes (debounced localStorage + background sync without re-rendering focused input!)
 el.dayContent.addEventListener("input", (ev) => {
@@ -1598,46 +1843,41 @@ el.dayContent.addEventListener("input", (ev) => {
   const nextLoad = field === "actual_load" ? input.value : prev.actual_load || "";
   const nextEffort = field === "actual_effort" ? input.value : prev.actual_effort || "";
 
-  // Temporarily avoid DOM clobber while typing inside input
-  suppressNextRender = true;
-  store.upsertLocalLog(
-    buildExerciseLogRecord({
-      week: weekObj.week,
-      dayKey: dayObj.day_key,
-      blockKey: blkKey,
-      rowIdx,
-      exercise: item.exercise,
-      actualLoad: nextLoad,
-      actualEffort: nextEffort,
-      notes: prev.notes || "",
-      visualRow: item.visual_row,
-      visualNotesRow: item.visual_notes_row,
-      visualTab: weekObj.visual_tab,
-      expressMode: state.expressMode,
-      altMode: state.altMode,
-    }),
-    { immediate: false }
-  );
-  // Still refresh just the sync status pill text
-  const pendingCount =
-    Object.keys(store.getState().outbox || {}).length +
-    Object.keys(store.getState().hrOutbox || {}).length;
-  el.syncPill.className = "sync-pill sync-pending";
-  el.syncLabel.textContent = `Pending (${pendingCount})`;
+  // Temporarily avoid DOM clobber while typing inside input (always reset flag via try/finally)
+  runWithoutRender(() => {
+    store.upsertLocalLog(
+      buildExerciseLogRecord({
+        week: weekObj.week,
+        dayKey: dayObj.day_key,
+        blockKey: blkKey,
+        rowIdx,
+        exercise: item.exercise,
+        actualLoad: nextLoad,
+        actualEffort: nextEffort,
+        notes: prev.notes || "",
+        visualRow: item.visual_row,
+        visualNotesRow: item.visual_notes_row,
+        visualTab: weekObj.visual_tab,
+        expressMode: state.expressMode,
+        altMode: state.altMode,
+      }),
+      { immediate: false }
+    );
+  });
+  // Still refresh just the sync status pill (preserving Demo / Sync Error rules)
+  renderSyncPill(store.getState());
 });
 
 // Notes modal events
 el.notesTextarea.addEventListener("input", () => {
-  suppressNextRender = true;
-  persistNotesDraft(false);
+  runWithoutRender(() => persistNotesDraft(false));
 });
 
 el.notesQuickTags.addEventListener("click", (ev) => {
   const btn = ev.target.closest("[data-quick-tag]");
   if (!btn) return;
   el.notesTextarea.value = appendQuickTag(el.notesTextarea.value, btn.dataset.quickTag);
-  suppressNextRender = true;
-  persistNotesDraft(false);
+  runWithoutRender(() => persistNotesDraft(false));
   el.notesTextarea.focus();
 });
 
@@ -1648,13 +1888,7 @@ el.notesSaveBtn.addEventListener("click", () => {
   showToast("Notes saved");
 });
 
-el.notesCancelBtn.addEventListener("click", () => {
-  if (ui.notesTarget && el.notesTextarea.value !== (ui.notesTarget.initialText || "")) {
-    persistNotesDraft(false);
-  }
-  closeNotesModal();
-  render(store.getState());
-});
+el.notesCancelBtn.addEventListener("click", dismissNotesModal);
 
 if (el.notesExpandBtn) {
   el.notesExpandBtn.addEventListener("click", () => {
@@ -1669,11 +1903,7 @@ if (el.notesExpandBtn) {
 
 el.notesModal.addEventListener("click", (ev) => {
   if (ev.target === el.notesModal) {
-    if (ui.notesTarget && el.notesTextarea.value !== (ui.notesTarget.initialText || "")) {
-      persistNotesDraft(false);
-    }
-    closeNotesModal();
-    render(store.getState());
+    dismissNotesModal();
   }
 });
 
@@ -1684,14 +1914,15 @@ if (window.visualViewport) {
 
 // Settings modal events
 el.btnSettings.addEventListener("click", () => {
+  rememberModalTrigger();
   el.settingsFeedback.classList.add("hidden");
   renderSettingsMeta(store.getState());
   el.settingsModal.classList.remove("hidden");
 });
 
-el.settingsCloseBtn.addEventListener("click", () => el.settingsModal.classList.add("hidden"));
+el.settingsCloseBtn.addEventListener("click", () => closeModal(el.settingsModal));
 el.settingsModal.addEventListener("click", (ev) => {
-  if (ev.target === el.settingsModal) el.settingsModal.classList.add("hidden");
+  if (ev.target === el.settingsModal) closeModal(el.settingsModal);
 });
 
 el.settingsRefreshBtn.addEventListener("click", async () => {
@@ -1706,21 +1937,27 @@ el.settingsRefreshBtn.addEventListener("click", async () => {
 
 if (el.settingsReloadAppBtn) {
   el.settingsReloadAppBtn.addEventListener("click", async () => {
+    if (!navigator.onLine) {
+      showToast("You are offline — connect to check for app updates", 3200);
+      return;
+    }
     el.settingsReloadAppBtn.disabled = true;
     el.settingsReloadAppBtn.textContent = "Checking for update…";
     try {
-      await store.flushOutbox();
-      if ("caches" in window) {
-        const names = await caches.keys();
-        await Promise.all(names.map((n) => caches.delete(n)));
-      }
+      await store.flushOutbox().catch(() => {});
       if ("serviceWorker" in navigator) {
-        const regs = await navigator.serviceWorker.getRegistrations();
+        const regs = ui.swReg ? [ui.swReg] : await navigator.serviceWorker.getRegistrations();
         await Promise.all(regs.map((r) => r.update()));
       }
     } catch {
-      // Proceed to reload regardless
+      // Proceed to reload when online even if SW update check throws
     }
+    window.location.reload();
+  });
+}
+
+if (el.updateBannerBtn) {
+  el.updateBannerBtn.addEventListener("click", () => {
     window.location.reload();
   });
 }
@@ -1730,7 +1967,8 @@ el.settingsCopyPairBtn.addEventListener("click", async () => {
   if (!url) return;
   try {
     await navigator.clipboard.writeText(url);
-    el.settingsFeedback.textContent = "Quick-Pair link copied! Paste it in Safari or Chrome to pair instantly.";
+    el.settingsFeedback.textContent =
+      "Quick-Pair link copied (includes your PIN — keep private)! Paste it in Safari or Chrome to pair instantly.";
   } catch {
     el.settingsFeedback.textContent = url;
   }
@@ -1738,11 +1976,18 @@ el.settingsCopyPairBtn.addEventListener("click", async () => {
 });
 
 el.settingsDisconnectBtn.addEventListener("click", () => {
-  if (!window.confirm("Disconnect this backend and clear local cached plan from this device?")) {
+  const pending = getPendingCount();
+  const confirmMsg =
+    pending > 0
+      ? `Disconnect this backend and clear local cached plan from this device? ${pending} unsynced ${
+          pending === 1 ? "change" : "changes"
+        } will be lost.`
+      : "Disconnect this backend and clear local cached plan from this device?";
+  if (!window.confirm(confirmMsg)) {
     return;
   }
   store.disconnect();
-  el.settingsModal.classList.add("hidden");
+  closeModal(el.settingsModal);
   renderSetupProviders();
   showToast("Disconnected");
 });
@@ -1785,7 +2030,7 @@ if (el.settingsHrSaveBtn) {
 
 if (el.settingsHrSyncBtn) {
   el.settingsHrSyncBtn.addEventListener("click", async () => {
-    el.settingsModal.classList.add("hidden");
+    closeModal(el.settingsModal);
     await triggerHrSync({ includeAllTypes: false });
   });
 }
@@ -1801,11 +2046,11 @@ if (el.settingsHrClearBtn) {
 
 // HR Workout Picker Modal events
 if (el.hrPickerCloseBtn) {
-  el.hrPickerCloseBtn.addEventListener("click", () => el.hrPickerModal.classList.add("hidden"));
+  el.hrPickerCloseBtn.addEventListener("click", () => closeModal(el.hrPickerModal));
 }
 if (el.hrPickerModal) {
   el.hrPickerModal.addEventListener("click", (ev) => {
-    if (ev.target === el.hrPickerModal) el.hrPickerModal.classList.add("hidden");
+    if (ev.target === el.hrPickerModal) closeModal(el.hrPickerModal);
   });
 }
 if (el.hrPickerAllTypes) {
@@ -1829,18 +2074,35 @@ if (el.hrPickerBody) {
       linkStatus: "manual",
       recomputeSegments: true,
     });
-    el.hrPickerModal.classList.add("hidden");
+    closeModal(el.hrPickerModal);
     showToast("HR workout attached!");
   });
 }
+
+// Global keyboard accessibility: Escape dismisses the topmost open modal
+document.addEventListener("keydown", (ev) => {
+  if (ev.key !== "Escape") return;
+  if (isModalOpen(el.notesModal)) {
+    ev.preventDefault();
+    dismissNotesModal();
+  } else if (isModalOpen(el.hrPickerModal)) {
+    ev.preventDefault();
+    closeModal(el.hrPickerModal);
+  } else if (isModalOpen(el.settingsModal)) {
+    ev.preventDefault();
+    closeModal(el.settingsModal);
+  } else if (isModalOpen(el.benchmarksModal)) {
+    ev.preventDefault();
+    closeModal(el.benchmarksModal);
+  }
+});
 
 function maybeBackgroundRefresh() {
   const st = store.getState();
   if (!st.providerId || st.providerId === "local-demo" || !navigator.onLine) return;
   const now = Date.now();
   if (now - ui.lastForegroundRefreshAt < FOREGROUND_REFRESH_COOLDOWN_MS) return;
-  const notesOpen = el.notesModal && !el.notesModal.classList.contains("hidden");
-  if (notesOpen) return;
+  if (isModalOpen(el.notesModal)) return;
   ui.lastForegroundRefreshAt = now;
   store.refresh();
 }
@@ -1852,10 +2114,7 @@ document.addEventListener("visibilitychange", () => {
   } else if (document.visibilityState === "visible") {
     if (ui.wakeLockEnabled) applyWakeLock(true);
     if (ui.swReg) ui.swReg.update().catch(() => {});
-    const st = store.getState();
-    const pending =
-      Object.keys(st.outbox || {}).length + Object.keys(st.hrOutbox || {}).length;
-    if (pending > 0) {
+    if (getPendingCount() > 0) {
       store.flushOutbox();
     }
     maybeBackgroundRefresh();
@@ -1867,7 +2126,6 @@ window.addEventListener("online", () => {
   maybeBackgroundRefresh();
 });
 
-let suppressNextRender = false;
 store.subscribe((nextState) => {
   if (suppressNextRender) {
     suppressNextRender = false;
@@ -1879,6 +2137,8 @@ store.subscribe((nextState) => {
 /* ---------------- Bootstrap ---------------- */
 
 async function init() {
+  const hadController = Boolean("serviceWorker" in navigator && navigator.serviceWorker.controller);
+
   applyTheme(getSavedTheme());
   renderSetupProviders();
 
@@ -1901,29 +2161,38 @@ async function init() {
         el.setupError.textContent = err && err.message ? err.message : String(err);
         el.setupError.classList.remove("hidden");
       }
+    } else {
+      const errMsg = "Invalid or corrupted Quick-Pair link. Please copy a fresh link from Settings.";
+      el.setupError.textContent = errMsg;
+      el.setupError.classList.remove("hidden");
+      showToast(errMsg, 4000);
     }
   }
 
-  // Handle Google Health OAuth callback (#access_token= / #error=) before rendering
-  const handledOAuth = await handleHrOAuthCallbackOnBoot();
+  // Synchronously detect & validate Google Health OAuth callback (scrubbing URL) without blocking first render
+  const oauthTask = prepareHrOAuthCallbackOnBoot();
 
   render(store.getState());
 
-  // Background refresh when already paired (never blocks instant cached render!)
-  const cur = store.getState();
-  if (!handledOAuth && cur.providerId && cur.providerId !== "local-demo" && navigator.onLine) {
-    ui.lastForegroundRefreshAt = Date.now();
-    store.refresh();
+  if (oauthTask && typeof oauthTask.run === "function") {
+    // Non-blocking: first render is already painted
+    oauthTask.run();
+  } else if (!oauthTask) {
+    // Background refresh when already paired (never blocks instant cached render!)
+    const cur = store.getState();
+    if (cur.providerId && cur.providerId !== "local-demo" && navigator.onLine) {
+      ui.lastForegroundRefreshAt = Date.now();
+      store.refresh();
+    }
   }
 
   // Register Service Worker for offline shell caching & safe auto-activate updates across Chrome + Home Screen
   if ("serviceWorker" in navigator) {
     let reloading = false;
     navigator.serviceWorker.addEventListener("controllerchange", () => {
-      if (reloading) return;
-      const notesOpen = el.notesModal && !el.notesModal.classList.contains("hidden");
-      if (notesOpen) {
-        showToast("App updated — tap Check for Update in Settings after saving notes", 4000);
+      if (!hadController || reloading) return;
+      if (isAnyModalOpen() || isTimerRunning()) {
+        showUpdateReadyBanner();
         return;
       }
       reloading = true;

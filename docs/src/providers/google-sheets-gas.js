@@ -1,5 +1,7 @@
 import { normalizePlanBundle } from "./provider-interface.js";
 
+export const GAS_REQUEST_TIMEOUT_MS = 25_000;
+
 /**
  * First production SyncProvider implementation:
  * "Bring Your Own Google Sheet" via Google Apps Script JSON Web App (gas/Code.gs).
@@ -63,14 +65,15 @@ export const googleSheetsGasProvider = {
     return check.ok ? { scriptUrl, pin } : null;
   },
 
-  async pull(config, fetchImpl = globalThis.fetch) {
+  async pull(config, fetchImpl = globalThis.fetch, options = {}) {
     const check = this.validateConfig(config);
     if (!check.ok) throw new Error(check.error);
 
     const data = await postGas_(
       config.scriptUrl.trim(),
       { pin: config.pin.trim(), action: "pull" },
-      fetchImpl
+      fetchImpl,
+      options && options.timeoutMs
     );
 
     return {
@@ -81,7 +84,7 @@ export const googleSheetsGasProvider = {
     };
   },
 
-  async push(config, records, fetchImpl = globalThis.fetch) {
+  async push(config, records, fetchImpl = globalThis.fetch, options = {}) {
     const check = this.validateConfig(config);
     if (!check.ok) throw new Error(check.error);
 
@@ -92,7 +95,8 @@ export const googleSheetsGasProvider = {
         action: "push",
         records: Array.isArray(records) ? records : [],
       },
-      fetchImpl
+      fetchImpl,
+      options && options.timeoutMs
     );
 
     return {
@@ -100,11 +104,12 @@ export const googleSheetsGasProvider = {
       synced: Number(data.synced || 0),
       skippedStale: Number(data.skipped_stale || 0),
       warnings: Array.isArray(data.warnings) ? data.warnings : [],
+      rejected: Array.isArray(data.rejected) ? data.rejected : [],
       serverTime: String(data.serverTime || new Date().toISOString()),
     };
   },
 
-  async pushHr(config, sessions, fetchImpl = globalThis.fetch) {
+  async pushHr(config, sessions, fetchImpl = globalThis.fetch, options = {}) {
     const check = this.validateConfig(config);
     if (!check.ok) throw new Error(check.error);
 
@@ -115,7 +120,8 @@ export const googleSheetsGasProvider = {
         action: "push_hr",
         sessions: Array.isArray(sessions) ? sessions : [],
       },
-      fetchImpl
+      fetchImpl,
+      options && options.timeoutMs
     );
 
     return {
@@ -123,20 +129,42 @@ export const googleSheetsGasProvider = {
       synced: Number(data.synced || 0),
       skippedStale: Number(data.skipped_stale || 0),
       warnings: Array.isArray(data.warnings) ? data.warnings : [],
+      rejected: Array.isArray(data.rejected) ? data.rejected : [],
+      mergedSessions: Array.isArray(data.merged_sessions) ? data.merged_sessions : [],
       serverTime: String(data.serverTime || new Date().toISOString()),
     };
   },
 };
 
-async function postGas_(scriptUrl, payload, fetchImpl) {
-  const res = await fetchImpl(scriptUrl, {
-    method: "POST",
-    headers: {
-      "Content-Type": "text/plain;charset=utf-8",
-    },
-    body: JSON.stringify(payload),
-    redirect: "follow",
-  });
+async function postGas_(scriptUrl, payload, fetchImpl, timeoutMs = GAS_REQUEST_TIMEOUT_MS) {
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  let timer = null;
+  if (controller && timeoutMs > 0) {
+    timer = setTimeout(() => controller.abort(), timeoutMs);
+  }
+
+  let res;
+  try {
+    const fetchOpts = {
+      method: "POST",
+      headers: {
+        "Content-Type": "text/plain;charset=utf-8",
+      },
+      body: JSON.stringify(payload),
+      redirect: "follow",
+    };
+    if (controller) {
+      fetchOpts.signal = controller.signal;
+    }
+    res = await fetchImpl(scriptUrl, fetchOpts);
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      throw new Error("Sync request timed out — check your connection and try again.");
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 
   const rawText = await res.text();
   let data;
@@ -151,12 +179,33 @@ async function postGas_(scriptUrl, payload, fetchImpl) {
   if (!data || data.ok !== true) {
     const code = data && data.error ? data.error : "request_failed";
     if (code === "unauthorized") {
-      throw new Error("Invalid PIN. Check your APP_PIN and try again.");
+      const err = new Error("Invalid PIN. Check your APP_PIN and try again.");
+      err.code = code;
+      throw err;
     }
     if (code === "pin_not_configured") {
-      throw new Error("APP_PIN is not configured in Apps Script Project Settings -> Script Properties.");
+      const err = new Error("APP_PIN is not configured in Apps Script Project Settings -> Script Properties.");
+      err.code = code;
+      throw err;
     }
-    throw new Error((data && data.message) || `Backend error: ${code}`);
+    if (code === "unknown_action") {
+      const msg =
+        payload && payload.action === "push_hr"
+          ? "Update & redeploy Code.gs (New version) to enable Heart Rate sync."
+          : "Update & redeploy Code.gs (New version) — backend does not recognize this action.";
+      const err = new Error(msg);
+      err.code = code;
+      throw err;
+    }
+    if (code === "busy") {
+      const err = new Error((data && data.message) || "Spreadsheet is busy — will retry shortly.");
+      err.code = code;
+      err.retryable = true;
+      throw err;
+    }
+    const err = new Error((data && data.message) || `Backend error: ${code}`);
+    err.code = code;
+    throw err;
   }
   return data;
 }

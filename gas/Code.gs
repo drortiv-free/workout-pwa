@@ -23,6 +23,17 @@ const APP_PLAN_TAB = "AppPlan";
 const APP_LOGS_TAB = "AppLogs";
 const APP_HR_TAB = "AppHeartRate";
 const APP_PLAN_CHUNK_LIMIT = 40000;
+// Google Sheets hard limit is 50,000 characters per cell; stay safely below it.
+const SHEET_CELL_CHAR_LIMIT = 49000;
+// Spare rows added whenever an append would run past the sheet grid (getRange() throws out of bounds).
+const SHEET_GROW_PADDING_ROWS = 200;
+// Lock wait budget (ms). On timeout we return a retryable "busy" error instead of throwing.
+const LOCK_WAIT_MS = 20000;
+// Stored inside segments_json when the user explicitly cleared all Metcon segments, so the
+// "cleared" decision survives round-trips without changing the 22-column AppHeartRate schema.
+const SEGMENTS_CLEARED_MARKER_KIND = "cleared";
+// Link statuses chosen by the user that non-user (auto re-sync) pushes must never override.
+const USER_OWNED_LINK_STATUSES = ["manual", "dismissed"];
 
 const APP_HR_HEADERS = [
   "hr_workout_id",
@@ -71,6 +82,22 @@ const APP_LOGS_HEADERS = [
   "metrics_json",
 ];
 
+// 1-based column groups stored as Plain Text ("@") so Sheets never coerces user text:
+// e.g. date_iso "2026-12-12" -> Date, RPE "7-8" -> Date, "1:30" -> time, "=..."/"+..." -> formula.
+// AppLogs: A:B, D:H, J:M, R:S (week C, done I, metric_1..3 N:P, feeling Q stay numeric/boolean).
+const APP_LOGS_TEXT_COL_GROUPS = [
+  [1, 2],
+  [4, 8],
+  [10, 13],
+  [18, 19],
+];
+// AppHeartRate: A:H, L:M, T:V (numeric telemetry columns stay numeric).
+const APP_HR_TEXT_COL_GROUPS = [
+  [1, 8],
+  [12, 13],
+  [20, 22],
+];
+
 /**
  * Optional editor helper: set your PIN in Script Properties without using UI.
  * Run once in the Apps Script editor, then delete the literal PIN if you typed it.
@@ -109,6 +136,9 @@ function initStarterSheets(planBundleJson) {
     appendChunkedRows_(rows, "week_" + wk.week, wk, ts);
   });
 
+  ensureRowCapacity_(planSheet, rows.length, [[1, 3]]);
+  // Plain Text so JSON chunks starting with "=", "+" or "-" are never parsed as formulas.
+  applyTextFormat_(planSheet, 1, Math.max(sheetMaxRows_(planSheet), rows.length), [[1, 3]]);
   planSheet.getRange(1, 1, rows.length, 3).setValues(rows);
   if (typeof planSheet.hideSheet === "function") {
     planSheet.hideSheet();
@@ -199,16 +229,20 @@ function handlePush_(payload) {
       synced: 0,
       skipped_stale: 0,
       warnings: [],
+      rejected: [],
       serverTime: new Date().toISOString(),
     };
   }
 
   const lock = LockService.getScriptLock();
-  lock.waitLock(10000);
+  if (!acquireLock_(lock)) {
+    return busyResponse_();
+  }
   try {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     const logsSheet = ensureAppLogsSheet_(ss);
     const metricOrder = getMetricOrder_(ss);
+    const tz = spreadsheetTimeZone_(ss);
 
     const lastRow = logsSheet.getLastRow();
     const keyToRow = {};
@@ -219,7 +253,7 @@ function handlePush_(payload) {
         const k = String(existing[i][0] || "").trim();
         if (k) {
           keyToRow[k] = i + 2;
-          keyToUpdated[k] = String(existing[i][1] || "").trim();
+          keyToUpdated[k] = cellText_(existing[i][1], tz, "datetime").trim();
         }
       }
     }
@@ -227,7 +261,21 @@ function handlePush_(payload) {
     let synced = 0;
     let skippedStale = 0;
     const warnings = [];
+    const rejected = [];
     const appendBatch = [];
+    const appendIndexByKey = {};
+
+    // In-batch dedupe: only the newest copy of each log_key is written (ties -> last occurrence).
+    const winnerIdx = {};
+    for (let r = 0; r < records.length; r++) {
+      const rec = records[r];
+      if (!rec || !rec.log_key) continue;
+      const k = String(rec.log_key).trim();
+      const ts = String(rec.updated_at || "").trim();
+      if (winnerIdx[k] === undefined || ts >= String(records[winnerIdx[k]].updated_at || "").trim()) {
+        winnerIdx[k] = r;
+      }
+    }
 
     for (let r = 0; r < records.length; r++) {
       const rec = records[r];
@@ -237,6 +285,10 @@ function handlePush_(payload) {
       }
 
       const logKey = String(rec.log_key).trim();
+      if (winnerIdx[logKey] !== r) {
+        skippedStale += 1; // superseded by a newer copy in the same batch
+        continue;
+      }
       const incomingTs = String(rec.updated_at || new Date().toISOString()).trim();
       const existingTs = keyToUpdated[logKey] || "";
 
@@ -245,14 +297,23 @@ function handlePush_(payload) {
         continue;
       }
 
-      const rowVals = serializeLogRecord_(rec, incomingTs, metricOrder);
-      if (keyToRow[logKey]) {
-        logsSheet.getRange(keyToRow[logKey], 1, 1, APP_LOGS_HEADERS.length).setValues([rowVals]);
-      } else {
-        appendBatch.push({ logKey: logKey, ts: incomingTs, rowVals: rowVals });
+      try {
+        const rowVals = serializeLogRecord_(rec, incomingTs, metricOrder, warnings);
+        if (keyToRow[logKey]) {
+          applyTextFormat_(logsSheet, keyToRow[logKey], 1, APP_LOGS_TEXT_COL_GROUPS);
+          logsSheet.getRange(keyToRow[logKey], 1, 1, APP_LOGS_HEADERS.length).setValues([rowVals]);
+        } else if (appendIndexByKey[logKey] !== undefined) {
+          appendBatch[appendIndexByKey[logKey]] = rowVals;
+        } else {
+          appendIndexByKey[logKey] = appendBatch.length;
+          appendBatch.push(rowVals);
+        }
+        keyToUpdated[logKey] = incomingTs;
+        synced += 1;
+      } catch (err) {
+        rejected.push({ log_key: logKey, error: errMessage_(err) });
+        continue;
       }
-      keyToUpdated[logKey] = incomingTs;
-      synced += 1;
 
       const mirrorWarn = mirrorToVisualWeek_(ss, rec, metricOrder);
       if (mirrorWarn) {
@@ -261,11 +322,10 @@ function handlePush_(payload) {
     }
 
     if (appendBatch.length > 0) {
-      const startRow = Math.max(logsSheet.getLastRow() + 1, 2);
-      const values = appendBatch.map(function (item) {
-        return item.rowVals;
-      });
-      logsSheet.getRange(startRow, 1, values.length, APP_LOGS_HEADERS.length).setValues(values);
+      const startRow = Math.max(lastRow + 1, 2);
+      ensureRowCapacity_(logsSheet, startRow + appendBatch.length - 1, APP_LOGS_TEXT_COL_GROUPS);
+      applyTextFormat_(logsSheet, startRow, appendBatch.length, APP_LOGS_TEXT_COL_GROUPS);
+      logsSheet.getRange(startRow, 1, appendBatch.length, APP_LOGS_HEADERS.length).setValues(appendBatch);
     }
 
     return {
@@ -273,6 +333,7 @@ function handlePush_(payload) {
       synced: synced,
       skipped_stale: skippedStale,
       warnings: warnings,
+      rejected: rejected,
       serverTime: new Date().toISOString(),
     };
   } finally {
@@ -285,14 +346,15 @@ function readAppPlan_(ss) {
   if (!sheet || sheet.getLastRow() < 2) {
     throw new Error("AppPlan tab is missing or empty.");
   }
+  const tz = spreadsheetTimeZone_(ss);
   const values = sheet.getRange(2, 1, sheet.getLastRow() - 1, 3).getValues();
   const grouped = {};
   let latestUpdated = "";
 
   for (let i = 0; i < values.length; i++) {
-    const rawKey = String(values[i][0] || "").trim();
-    const updatedAt = String(values[i][1] || "").trim();
-    const chunk = String(values[i][2] || "");
+    const rawKey = cellText_(values[i][0], tz, "text").trim();
+    const updatedAt = cellText_(values[i][1], tz, "datetime").trim();
+    const chunk = cellText_(values[i][2], tz, "text");
     if (!rawKey) continue;
     if (updatedAt > latestUpdated) latestUpdated = updatedAt;
 
@@ -349,6 +411,7 @@ function readAppLogs_(ss, meta) {
   if (!sheet || sheet.getLastRow() < 2) {
     return [];
   }
+  const tz = spreadsheetTimeZone_(ss);
   const values = sheet.getRange(2, 1, sheet.getLastRow() - 1, APP_LOGS_HEADERS.length).getValues();
   const schemaMetrics =
     meta && meta.checkin_schema && Array.isArray(meta.checkin_schema.metrics)
@@ -360,11 +423,11 @@ function readAppLogs_(ss, meta) {
   const out = [];
   for (let i = 0; i < values.length; i++) {
     const row = values[i];
-    const logKey = String(row[0] || "").trim();
+    const logKey = cellText_(row[0], tz, "text").trim();
     if (!logKey) continue;
 
     let metrics = {};
-    const rawJson = String(row[18] || "").trim();
+    const rawJson = cellText_(row[18], tz, "text").trim();
     if (rawJson) {
       try {
         const obj = JSON.parse(rawJson);
@@ -402,27 +465,27 @@ function readAppLogs_(ss, meta) {
 
     out.push({
       log_key: logKey,
-      updated_at: String(row[1] || ""),
+      updated_at: cellText_(row[1], tz, "datetime"),
       week: row[2] !== "" && row[2] !== null ? Number(row[2]) : null,
-      day_key: String(row[3] || ""),
-      date_iso: String(row[4] || ""),
-      record_type: String(row[5] || ""),
-      block_key: String(row[6] || ""),
-      exercise: String(row[7] || ""),
+      day_key: cellText_(row[3], tz, "text"),
+      date_iso: cellText_(row[4], tz, "date"),
+      record_type: cellText_(row[5], tz, "text"),
+      block_key: cellText_(row[6], tz, "text"),
+      exercise: cellText_(row[7], tz, "text"),
       done: doneVal,
-      actual_load: row[9] !== "" && row[9] !== null && row[9] !== undefined ? String(row[9]) : "",
-      actual_effort: row[10] !== "" && row[10] !== null && row[10] !== undefined ? String(row[10]) : "",
-      notes: String(row[11] || ""),
-      day_status: String(row[12] || ""),
+      actual_load: cellText_(row[9], tz, "text"),
+      actual_effort: cellText_(row[10], tz, "text"),
+      notes: cellText_(row[11], tz, "text"),
+      day_status: cellText_(row[12], tz, "text"),
       metrics: metrics,
       feeling: feelingVal,
-      mode_flags: String(row[17] || ""),
+      mode_flags: cellText_(row[17], tz, "text"),
     });
   }
   return out;
 }
 
-function serializeLogRecord_(rec, ts, metricOrder) {
+function serializeLogRecord_(rec, ts, metricOrder, warnings) {
   const cleanMetrics = {};
   if (rec.metrics && typeof rec.metrics === "object") {
     Object.keys(rec.metrics).forEach(function (k) {
@@ -442,25 +505,40 @@ function serializeLogRecord_(rec, ts, metricOrder) {
     rec.feeling !== "" && rec.feeling !== null && rec.feeling !== undefined ? Number(rec.feeling) : "";
   const metricsJson = Object.keys(cleanMetrics).length > 0 ? JSON.stringify(cleanMetrics) : "";
 
+  let notesStr = String(rec.notes || "");
+  if (notesStr.length > SHEET_CELL_CHAR_LIMIT) {
+    notesStr = notesStr.slice(0, SHEET_CELL_CHAR_LIMIT);
+    if (Array.isArray(warnings)) {
+      warnings.push("Truncated oversized notes for " + rec.log_key);
+    }
+  }
+
+  const loadVal =
+    rec.actual_load !== undefined && rec.actual_load !== null ? sanitizeSheetCell_(parseNumberIfClean_(rec.actual_load)) : "";
+  const effortVal =
+    rec.actual_effort !== undefined && rec.actual_effort !== null
+      ? sanitizeSheetCell_(parseNumberIfClean_(rec.actual_effort))
+      : "";
+
   return [
-    String(rec.log_key).trim(),
-    ts,
+    sanitizeSheetCell_(String(rec.log_key).trim()),
+    String(ts || ""),
     rec.week !== undefined && rec.week !== null && rec.week !== "" ? Number(rec.week) : "",
-    String(rec.day_key || ""),
+    sanitizeSheetCell_(String(rec.day_key || "")),
     String(rec.date_iso || ""),
-    String(rec.record_type || ""),
-    String(rec.block_key || ""),
-    String(rec.exercise || ""),
+    sanitizeSheetCell_(String(rec.record_type || "")),
+    sanitizeSheetCell_(String(rec.block_key || "")),
+    sanitizeSheetCell_(String(rec.exercise || "")),
     doneCell,
-    rec.actual_load !== undefined && rec.actual_load !== null ? parseNumberIfClean_(rec.actual_load) : "",
-    rec.actual_effort !== undefined && rec.actual_effort !== null ? parseNumberIfClean_(rec.actual_effort) : "",
-    String(rec.notes || ""),
-    String(rec.day_status || ""),
+    loadVal,
+    effortVal,
+    sanitizeSheetCell_(notesStr),
+    sanitizeSheetCell_(String(rec.day_status || "")),
     m1,
     m2,
     m3,
     feelingCell,
-    String(rec.mode_flags || ""),
+    sanitizeSheetCell_(String(rec.mode_flags || "")),
     metricsJson,
   ];
 }
@@ -482,14 +560,14 @@ function mirrorToVisualWeek_(ss, rec, metricOrder) {
       }
     } else if (rtype === "exercise") {
       if (rec.actual_load !== undefined && rec.actual_load !== null) {
-        sheet.getRange(visualRow, 8).setValue(parseNumberIfClean_(rec.actual_load)); // Col H Actual kg
+        setVisualCell_(sheet.getRange(visualRow, 8), parseNumberIfClean_(rec.actual_load)); // Col H Actual load
       }
       if (rec.actual_effort !== undefined && rec.actual_effort !== null) {
-        sheet.getRange(visualRow, 9).setValue(parseNumberIfClean_(rec.actual_effort)); // Col I Actual RPE
+        setVisualCell_(sheet.getRange(visualRow, 9), parseNumberIfClean_(rec.actual_effort)); // Col I Actual effort
       }
       if (rec.notes !== undefined && rec.notes !== null) {
         const notesRow = Number(rec.visual_notes_row || visualRow);
-        sheet.getRange(notesRow, 10).setValue(String(rec.notes)); // Col J Results & Notes
+        setVisualCell_(sheet.getRange(notesRow, 10), String(rec.notes)); // Col J Results & Notes
       }
     } else if (rtype === "checkin") {
       const m = rec.metrics && typeof rec.metrics === "object" ? rec.metrics : {};
@@ -498,17 +576,35 @@ function mirrorToVisualWeek_(ss, rec, metricOrder) {
       const m3 = metricOrder[2] && m[metricOrder[2]] !== undefined && m[metricOrder[2]] !== "" ? Number(m[metricOrder[2]]) : "";
       const feel = rec.feeling !== "" && rec.feeling !== null && rec.feeling !== undefined ? Number(rec.feeling) : "";
 
-      sheet.getRange(visualRow, 3).setValue(String(rec.day_status || "")); // Col C Day Status
-      sheet.getRange(visualRow, 5).setValue(m1); // Col E Metric 1 (L4-L5)
-      sheet.getRange(visualRow, 6).setValue(m2); // Col F Metric 2 (R-Sh)
-      sheet.getRange(visualRow, 7).setValue(m3); // Col G Metric 3 (Rest Nerve)
+      setVisualCell_(sheet.getRange(visualRow, 3), String(rec.day_status || "")); // Col C Day Status
+      sheet.getRange(visualRow, 5).setValue(m1); // Col E Metric 1
+      sheet.getRange(visualRow, 6).setValue(m2); // Col F Metric 2
+      sheet.getRange(visualRow, 7).setValue(m3); // Col G Metric 3
       sheet.getRange(visualRow, 8).setValue(feel); // Col H Feeling (1-5)
-      sheet.getRange(visualRow, 9).setValue(String(rec.notes || "")); // Col I Session Notes
+      setVisualCell_(sheet.getRange(visualRow, 9), String(rec.notes || "")); // Col I Session Notes
     }
     return null;
   } catch (err) {
-    return "Visual mirror skipped for " + rec.log_key + ": " + (err && err.message ? err.message : String(err));
+    return "Visual mirror skipped for " + rec.log_key + ": " + errMessage_(err);
   }
+}
+
+function setVisualCell_(range, val) {
+  if (typeof val === "string" && val !== "") {
+    if (/^[=+\-@]/.test(val)) {
+      if (typeof range.setNumberFormat === "function") {
+        range.setNumberFormat("General");
+      }
+      range.setValue(sanitizeSheetCell_(val));
+    } else {
+      if (typeof range.setNumberFormat === "function") {
+        range.setNumberFormat("@");
+      }
+      range.setValue(val);
+    }
+    return;
+  }
+  range.setValue(val);
 }
 
 function getMetricOrder_(ss) {
@@ -531,6 +627,7 @@ function ensureAppLogsSheet_(ss) {
     sheet = ss.insertSheet(APP_LOGS_TAB);
   }
   if (sheet.getLastRow() === 0) {
+    applyTextFormat_(sheet, 1, sheetMaxRows_(sheet), APP_LOGS_TEXT_COL_GROUPS);
     sheet.getRange(1, 1, 1, APP_LOGS_HEADERS.length).setValues([APP_LOGS_HEADERS]);
     if (typeof sheet.setFrozenRows === "function") {
       sheet.setFrozenRows(1);
@@ -548,6 +645,7 @@ function ensureAppHeartRateSheet_(ss) {
     }
   }
   if (sheet.getLastRow() === 0) {
+    applyTextFormat_(sheet, 1, sheetMaxRows_(sheet), APP_HR_TEXT_COL_GROUPS);
     sheet.getRange(1, 1, 1, APP_HR_HEADERS.length).setValues([APP_HR_HEADERS]);
     if (typeof sheet.setFrozenRows === "function") {
       sheet.setFrozenRows(1);
@@ -564,37 +662,60 @@ function handlePushHr_(payload) {
       synced: 0,
       skipped_stale: 0,
       warnings: [],
+      rejected: [],
+      merged_sessions: [],
       serverTime: new Date().toISOString(),
     };
   }
 
   const lock = LockService.getScriptLock();
-  lock.waitLock(10000);
+  if (!acquireLock_(lock)) {
+    return busyResponse_();
+  }
   try {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     const hrSheet = ensureAppHeartRateSheet_(ss);
+    const tz = spreadsheetTimeZone_(ss);
 
     const lastRow = hrSheet.getLastRow();
     const existingById = {};
     if (lastRow >= 2) {
       const rows = hrSheet.getRange(2, 1, lastRow - 1, APP_HR_HEADERS.length).getValues();
       for (let i = 0; i < rows.length; i++) {
-        const id = String(rows[i][0] || "").trim();
+        const id = cellText_(rows[i][0], tz, "text").trim();
         if (!id) continue;
+        const decodedSegs = decodeSegmentsCell_(rows[i][20]);
         existingById[id] = {
           rowNum: i + 2,
-          updated_at: String(rows[i][1] || "").trim(),
-          linked_week: rows[i][10] !== "" && rows[i][10] !== null ? Number(rows[i][10]) : null,
-          linked_day_key: String(rows[i][11] || "").trim(),
-          link_status: String(rows[i][12] || "").trim(),
-          segments: safeParseJsonArray_(rows[i][20]),
+          batchIdx: -1,
+          updated_at: cellText_(rows[i][1], tz, "datetime").trim(),
+          linked_week: numOrNull_(rows[i][10]),
+          linked_day_key: cellText_(rows[i][11], tz, "text").trim(),
+          link_status: cellText_(rows[i][12], tz, "text").trim().toLowerCase() || "unlinked",
+          segments: decodedSegs.segments,
+          segments_cleared: decodedSegs.segments_cleared,
         };
+      }
+    }
+
+    // In-batch dedupe: only process the newest copy per hr_workout_id (ties -> last occurrence).
+    // Preserve user intent if an earlier item in the same batch carried explicit user intent at the same ts.
+    const winnerIdx = {};
+    for (let s = 0; s < sessions.length; s++) {
+      const raw = sessions[s];
+      if (!raw || !raw.hr_workout_id) continue;
+      const id = String(raw.hr_workout_id).trim();
+      const ts = String(raw.updated_at || "").trim();
+      if (winnerIdx[id] === undefined || ts >= String(sessions[winnerIdx[id]].updated_at || "").trim()) {
+        winnerIdx[id] = s;
       }
     }
 
     let synced = 0;
     let skippedStale = 0;
     const warnings = [];
+    const rejected = [];
+    const mergedSessions = [];
     const appendBatch = [];
 
     for (let s = 0; s < sessions.length; s++) {
@@ -605,6 +726,11 @@ function handlePushHr_(payload) {
       }
 
       const id = String(raw.hr_workout_id).trim();
+      if (winnerIdx[id] !== s) {
+        skippedStale += 1;
+        continue;
+      }
+
       const incomingTs = String(raw.updated_at || new Date().toISOString()).trim();
       const prev = existingById[id];
 
@@ -613,51 +739,104 @@ function handlePushHr_(payload) {
         continue;
       }
 
-      // Preserve existing manual day link and user_confirmed segments against non-manual auto re-syncs
       const merged = Object.assign({}, raw);
+      merged.hr_workout_id = id;
+      merged.updated_at = incomingTs;
+      const incomingLinkIntent = String(raw.link_intent || "").trim().toLowerCase();
+      const incomingSegIntent = String(raw.segments_intent || "").trim().toLowerCase();
+      const incomingLinkStatus = String(merged.link_status || "unlinked").trim().toLowerCase();
+      merged.link_status = incomingLinkStatus || "unlinked";
+      merged.segments = Array.isArray(merged.segments)
+        ? merged.segments.filter(function (seg) {
+            return seg && seg.kind !== SEGMENTS_CLEARED_MARKER_KIND;
+          })
+        : [];
+      merged.segments_cleared = Boolean(raw.segments_cleared) && merged.segments.length === 0;
+
+      // Preserve existing user-owned day links ("manual" or "dismissed") and user-owned segments
+      // ("user_confirmed" or explicitly cleared) against non-user auto re-syncs, while honoring
+      // explicit user unlinks, reassignments, clears, and re-detections (intent === "user").
       if (prev) {
-        const incomingLinkStatus = String(merged.link_status || "unlinked").trim().toLowerCase();
-        if (prev.link_status === "manual" && incomingLinkStatus !== "manual") {
+        const prevLinkUserOwned = USER_OWNED_LINK_STATUSES.indexOf(prev.link_status) !== -1;
+        const incomingLinkUserOwned =
+          incomingLinkIntent === "user" || USER_OWNED_LINK_STATUSES.indexOf(incomingLinkStatus) !== -1;
+        if (prevLinkUserOwned && !incomingLinkUserOwned) {
           merged.linked_week = prev.linked_week;
           merged.linked_day_key = prev.linked_day_key;
-          merged.link_status = "manual";
+          merged.link_status = prev.link_status;
         }
-        const prevConfirmed = prev.segments.filter(function (seg) {
+
+        const prevHasConfirmed = prev.segments.some(function (seg) {
           return seg && seg.user_confirmed === true;
         });
-        const incomingSegs = Array.isArray(merged.segments) ? merged.segments : [];
-        const incomingHasConfirmed = incomingSegs.some(function (seg) {
+        const incomingHasConfirmed = merged.segments.some(function (seg) {
           return seg && seg.user_confirmed === true;
         });
-        if (prevConfirmed.length > 0 && !incomingHasConfirmed) {
-          merged.segments = prev.segments;
+        const incomingSegUserOwned = incomingSegIntent === "user" || incomingHasConfirmed;
+
+        if (!incomingSegUserOwned) {
+          if (prevHasConfirmed) {
+            merged.segments = prev.segments;
+            merged.segments_cleared = false;
+          } else if (prev.segments_cleared) {
+            merged.segments = [];
+            merged.segments_cleared = true;
+          }
         }
       }
 
-      const rowVals = serializeHrSession_(merged, incomingTs);
-      if (prev) {
-        hrSheet.getRange(prev.rowNum, 1, 1, APP_HR_HEADERS.length).setValues([rowVals]);
-        prev.updated_at = incomingTs;
-        prev.linked_week = merged.linked_week;
-        prev.linked_day_key = merged.linked_day_key;
-        prev.link_status = merged.link_status;
-        prev.segments = Array.isArray(merged.segments) ? merged.segments : [];
-      } else {
-        appendBatch.push(rowVals);
-        existingById[id] = {
-          rowNum: lastRow + appendBatch.length + 1,
+      try {
+        const rowVals = serializeHrSession_(merged, incomingTs, warnings);
+        if (prev && prev.rowNum > 0) {
+          applyTextFormat_(hrSheet, prev.rowNum, 1, APP_HR_TEXT_COL_GROUPS);
+          hrSheet.getRange(prev.rowNum, 1, 1, APP_HR_HEADERS.length).setValues([rowVals]);
+          prev.updated_at = incomingTs;
+          prev.linked_week = numOrNull_(merged.linked_week);
+          prev.linked_day_key = String(merged.linked_day_key || "");
+          prev.link_status = merged.link_status;
+          prev.segments = merged.segments;
+          prev.segments_cleared = merged.segments_cleared;
+        } else if (prev && prev.batchIdx >= 0) {
+          appendBatch[prev.batchIdx] = rowVals;
+          prev.updated_at = incomingTs;
+          prev.linked_week = numOrNull_(merged.linked_week);
+          prev.linked_day_key = String(merged.linked_day_key || "");
+          prev.link_status = merged.link_status;
+          prev.segments = merged.segments;
+          prev.segments_cleared = merged.segments_cleared;
+        } else {
+          const batchIdx = appendBatch.length;
+          appendBatch.push(rowVals);
+          existingById[id] = {
+            rowNum: -1,
+            batchIdx: batchIdx,
+            updated_at: incomingTs,
+            linked_week: numOrNull_(merged.linked_week),
+            linked_day_key: String(merged.linked_day_key || ""),
+            link_status: merged.link_status,
+            segments: merged.segments,
+            segments_cleared: merged.segments_cleared,
+          };
+        }
+        synced += 1;
+        mergedSessions.push({
+          hr_workout_id: id,
           updated_at: incomingTs,
-          linked_week: merged.linked_week,
-          linked_day_key: merged.linked_day_key,
+          linked_week: numOrNull_(merged.linked_week),
+          linked_day_key: String(merged.linked_day_key || ""),
           link_status: merged.link_status,
-          segments: Array.isArray(merged.segments) ? merged.segments : [],
-        };
+          segments: merged.segments,
+          segments_cleared: merged.segments_cleared,
+        });
+      } catch (err) {
+        rejected.push({ hr_workout_id: id, error: errMessage_(err) });
       }
-      synced += 1;
     }
 
     if (appendBatch.length > 0) {
-      const startRow = Math.max(hrSheet.getLastRow() + 1, 2);
+      const startRow = Math.max(lastRow + 1, 2);
+      ensureRowCapacity_(hrSheet, startRow + appendBatch.length - 1, APP_HR_TEXT_COL_GROUPS);
+      applyTextFormat_(hrSheet, startRow, appendBatch.length, APP_HR_TEXT_COL_GROUPS);
       hrSheet.getRange(startRow, 1, appendBatch.length, APP_HR_HEADERS.length).setValues(appendBatch);
     }
 
@@ -666,6 +845,8 @@ function handlePushHr_(payload) {
       synced: synced,
       skipped_stale: skippedStale,
       warnings: warnings,
+      rejected: rejected,
+      merged_sessions: mergedSessions,
       serverTime: new Date().toISOString(),
     };
   } finally {
@@ -678,27 +859,29 @@ function readAppHeartRate_(ss) {
   if (!sheet || sheet.getLastRow() < 2) {
     return [];
   }
+  const tz = spreadsheetTimeZone_(ss);
   const values = sheet.getRange(2, 1, sheet.getLastRow() - 1, APP_HR_HEADERS.length).getValues();
   const out = [];
   for (let i = 0; i < values.length; i++) {
     const row = values[i];
-    const id = String(row[0] || "").trim();
+    const id = cellText_(row[0], tz, "text").trim();
     if (!id) continue;
+    const decodedSegs = decodeSegmentsCell_(row[20]);
     out.push({
       schema_version: "1.0",
       hr_workout_id: id,
-      updated_at: String(row[1] || ""),
-      source: String(row[2] || ""),
-      activity_type: String(row[3] || "WORKOUT"),
-      display_name: String(row[4] || "Workout"),
-      date_iso: String(row[5] || ""),
-      start_iso: String(row[6] || ""),
-      end_iso: String(row[7] || ""),
+      updated_at: cellText_(row[1], tz, "datetime"),
+      source: cellText_(row[2], tz, "text"),
+      activity_type: cellText_(row[3], tz, "text") || "WORKOUT",
+      display_name: cellText_(row[4], tz, "text") || "Workout",
+      date_iso: cellText_(row[5], tz, "date"),
+      start_iso: cellText_(row[6], tz, "datetime"),
+      end_iso: cellText_(row[7], tz, "datetime"),
       utc_offset_sec: numOrZero_(row[8]),
       duration_sec: numOrZero_(row[9]),
       linked_week: numOrNull_(row[10]),
-      linked_day_key: String(row[11] || ""),
-      link_status: String(row[12] || "unlinked"),
+      linked_day_key: cellText_(row[11], tz, "text"),
+      link_status: cellText_(row[12], tz, "text") || "unlinked",
       avg_hr: numOrNull_(row[13]),
       max_hr: numOrNull_(row[14]),
       min_hr: numOrNull_(row[15]),
@@ -706,41 +889,193 @@ function readAppHeartRate_(ss) {
       hr_recovery_1m: numOrNull_(row[17]),
       sample_step_sec: numOrNull_(row[18]) || 15,
       zones_sec: safeParseJsonObject_(row[19], { z1: 0, z2: 0, z3: 0, z4: 0, z5: 0 }),
-      segments: safeParseJsonArray_(row[20]),
+      segments: decodedSegs.segments,
+      segments_cleared: decodedSegs.segments_cleared,
       hr_samples: safeParseJsonArray_(row[21]),
     });
   }
   return out;
 }
 
-function serializeHrSession_(s, ts) {
+function serializeHrSession_(s, ts, warnings) {
   const numCell = function (v) {
     return v !== undefined && v !== null && v !== "" && !Number.isNaN(Number(v)) ? Number(v) : "";
   };
+  let stepSec = numOrNull_(s.sample_step_sec) || 15;
+  let samples = Array.isArray(s.hr_samples) ? s.hr_samples : [];
+  let samplesJson = JSON.stringify(samples);
+  if (samplesJson.length > SHEET_CELL_CHAR_LIMIT && samples.length > 1) {
+    let factor = 2;
+    while (samplesJson.length > SHEET_CELL_CHAR_LIMIT && factor <= samples.length) {
+      const down = [];
+      for (let i = 0; i < samples.length; i += factor) {
+        down.push(samples[i]);
+      }
+      samplesJson = JSON.stringify(down);
+      if (samplesJson.length <= SHEET_CELL_CHAR_LIMIT) {
+        stepSec = stepSec * factor;
+        break;
+      }
+      factor += 1;
+    }
+    if (samplesJson.length > SHEET_CELL_CHAR_LIMIT) {
+      samplesJson = "[]";
+    }
+    if (Array.isArray(warnings)) {
+      warnings.push("Downsampled hr_samples to fit Sheets 50k cell limit for " + s.hr_workout_id);
+    }
+  }
+
+  const segList = Array.isArray(s.segments)
+    ? s.segments.filter(function (seg) {
+        return seg && seg.kind !== SEGMENTS_CLEARED_MARKER_KIND;
+      })
+    : [];
+  const segmentsToWrite =
+    segList.length === 0 && s.segments_cleared === true
+      ? [{ kind: SEGMENTS_CLEARED_MARKER_KIND, user_confirmed: true }]
+      : segList;
+
   return [
-    String(s.hr_workout_id).trim(),
-    ts,
-    String(s.source || ""),
-    String(s.activity_type || "WORKOUT"),
-    String(s.display_name || "Workout"),
+    sanitizeSheetCell_(String(s.hr_workout_id).trim()),
+    String(ts || ""),
+    sanitizeSheetCell_(String(s.source || "")),
+    sanitizeSheetCell_(String(s.activity_type || "WORKOUT")),
+    sanitizeSheetCell_(String(s.display_name || "Workout")),
     String(s.date_iso || ""),
     String(s.start_iso || ""),
     String(s.end_iso || ""),
     numCell(s.utc_offset_sec !== undefined ? s.utc_offset_sec : 0),
     numCell(s.duration_sec !== undefined ? s.duration_sec : 0),
     numCell(s.linked_week),
-    String(s.linked_day_key || ""),
-    String(s.link_status || "unlinked"),
+    sanitizeSheetCell_(String(s.linked_day_key || "")),
+    sanitizeSheetCell_(String(s.link_status || "unlinked")),
     numCell(s.avg_hr),
     numCell(s.max_hr),
     numCell(s.min_hr),
     numCell(s.active_kcal),
     numCell(s.hr_recovery_1m),
-    numCell(s.sample_step_sec || 15),
+    numCell(stepSec),
     JSON.stringify(s.zones_sec && typeof s.zones_sec === "object" ? s.zones_sec : { z1: 0, z2: 0, z3: 0, z4: 0, z5: 0 }),
-    JSON.stringify(Array.isArray(s.segments) ? s.segments : []),
-    JSON.stringify(Array.isArray(s.hr_samples) ? s.hr_samples : []),
+    JSON.stringify(segmentsToWrite),
+    samplesJson,
   ];
+}
+
+function decodeSegmentsCell_(raw) {
+  const arr = safeParseJsonArray_(raw);
+  let cleared = false;
+  const segments = [];
+  for (let i = 0; i < arr.length; i++) {
+    const item = arr[i];
+    if (item && item.kind === SEGMENTS_CLEARED_MARKER_KIND) {
+      cleared = true;
+    } else if (item) {
+      segments.push(item);
+    }
+  }
+  return {
+    segments: segments,
+    segments_cleared: cleared && segments.length === 0,
+  };
+}
+
+function acquireLock_(lock) {
+  if (typeof lock.tryLock === "function") {
+    return Boolean(lock.tryLock(LOCK_WAIT_MS));
+  }
+  try {
+    lock.waitLock(LOCK_WAIT_MS);
+    return true;
+  } catch (_err) {
+    return false;
+  }
+}
+
+function busyResponse_() {
+  return {
+    ok: false,
+    error: "busy",
+    retryable: true,
+    message: "Spreadsheet is busy processing another sync; please retry shortly.",
+    serverTime: new Date().toISOString(),
+  };
+}
+
+function spreadsheetTimeZone_(ss) {
+  if (ss && typeof ss.getSpreadsheetTimeZone === "function") {
+    return ss.getSpreadsheetTimeZone() || "UTC";
+  }
+  return "UTC";
+}
+
+function sheetMaxRows_(sheet) {
+  if (sheet && typeof sheet.getMaxRows === "function") {
+    return Math.max(1, Number(sheet.getMaxRows()) || 1);
+  }
+  return Math.max(1, sheet ? sheet.getLastRow() : 1);
+}
+
+function ensureRowCapacity_(sheet, requiredLastRow, textColGroups) {
+  if (!sheet || typeof sheet.getMaxRows !== "function" || typeof sheet.insertRowsAfter !== "function") {
+    return;
+  }
+  const currentMax = sheet.getMaxRows();
+  if (requiredLastRow <= currentMax) {
+    return;
+  }
+  const addCount = requiredLastRow - currentMax + SHEET_GROW_PADDING_ROWS;
+  sheet.insertRowsAfter(currentMax, addCount);
+  if (Array.isArray(textColGroups) && textColGroups.length > 0) {
+    applyTextFormat_(sheet, currentMax + 1, addCount, textColGroups);
+  }
+}
+
+function applyTextFormat_(sheet, startRow, numRows, colGroups) {
+  if (!sheet || numRows <= 0 || !Array.isArray(colGroups)) return;
+  for (let i = 0; i < colGroups.length; i++) {
+    const startCol = colGroups[i][0];
+    const endCol = colGroups[i][1];
+    const range = sheet.getRange(startRow, startCol, numRows, endCol - startCol + 1);
+    if (range && typeof range.setNumberFormat === "function") {
+      range.setNumberFormat("@");
+    }
+  }
+}
+
+function sanitizeSheetCell_(val) {
+  if (val === null || val === undefined) return "";
+  if (typeof val !== "string") return val;
+  if (/^[=+\-@]/.test(val)) {
+    return "'" + val;
+  }
+  return val;
+}
+
+function unsanitizeSheetCell_(str) {
+  if (typeof str !== "string") return "";
+  if (/^'[=+\-@]/.test(str)) {
+    return str.slice(1);
+  }
+  return str;
+}
+
+function cellText_(val, tz, mode) {
+  if (val === null || val === undefined || val === "") return "";
+  if (Object.prototype.toString.call(val) === "[object Date]" && !Number.isNaN(val.getTime())) {
+    if (mode === "date") {
+      if (typeof Utilities !== "undefined" && typeof Utilities.formatDate === "function") {
+        return Utilities.formatDate(val, tz || "UTC", "yyyy-MM-dd");
+      }
+      return val.toISOString().slice(0, 10);
+    }
+    return val.toISOString();
+  }
+  return unsanitizeSheetCell_(String(val));
+}
+
+function errMessage_(err) {
+  return err && err.message ? String(err.message) : String(err);
 }
 
 function numOrNull_(val) {
@@ -783,8 +1118,18 @@ function appendChunkedRows_(rows, key, obj, ts) {
     return;
   }
   let idx = 0;
-  for (let start = 0; start < raw.length; start += APP_PLAN_CHUNK_LIMIT) {
-    rows.push([key + "#" + idx, ts, raw.slice(start, start + APP_PLAN_CHUNK_LIMIT)]);
+  let start = 0;
+  while (start < raw.length) {
+    let end = Math.min(start + APP_PLAN_CHUNK_LIMIT, raw.length);
+    // Never split a UTF-16 surrogate pair across chunk boundaries
+    if (end < raw.length) {
+      const lastCode = raw.charCodeAt(end - 1);
+      if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+        end -= 1;
+      }
+    }
+    rows.push([key + "#" + idx, ts, raw.slice(start, end)]);
+    start = end;
     idx += 1;
   }
 }

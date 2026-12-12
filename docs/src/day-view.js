@@ -4,7 +4,12 @@ import { blockLogKey } from "./logging.js";
 /**
  * Determine which day_key should be displayed when opening the app:
  * 1. Honor an explicit manual day selection made earlier on the same local calendar date.
- * 2. Otherwise match today's weekday (0=Sun..6=Sat) against each day's declared `weekdays[]`.
+ * 2. Otherwise match today's weekday (0=Sun..6=Sat) against each day's declared `weekdays[]`:
+ *    a. an exact single-weekday slot (`weekdays: [dow]`) wins outright;
+ *    b. then the first flexible multi-weekday slot covering today that is not yet core-complete
+ *       (so a Tue/Wed slot already finished on Tuesday doesn't reopen on Wednesday when another
+ *       incomplete slot also covers Wednesday);
+ *    c. then the first slot of any kind covering today (same order inferWorkoutDayMatch uses).
  * 3. Otherwise pick the first incomplete day (ideal for sequential non-weekday splits).
  * 4. Fallback to the first day in the week.
  */
@@ -22,12 +27,27 @@ export function resolveDefaultDayKey(weekObj, logsByKey = {}, dayOverride = null
   }
 
   const dow = now.getDay();
-  const weekdayMatch = days.find((d) => Array.isArray(d.weekdays) && d.weekdays.includes(dow));
+  const coversToday = (d) => Array.isArray(d.weekdays) && d.weekdays.map(Number).includes(dow);
+  const exactMatch = days.find(
+    (d) => Array.isArray(d.weekdays) && d.weekdays.length === 1 && Number(d.weekdays[0]) === dow
+  );
+  if (exactMatch) {
+    return exactMatch.day_key;
+  }
+
+  const flexIncomplete = days.find(
+    (d) => coversToday(d) && !isDayCoreComplete(weekObj.week, d, logsByKey || {})
+  );
+  if (flexIncomplete) {
+    return flexIncomplete.day_key;
+  }
+
+  const weekdayMatch = days.find(coversToday);
   if (weekdayMatch) {
     return weekdayMatch.day_key;
   }
 
-  const firstIncomplete = days.find((d) => !isDayCoreComplete(weekObj.week, d, logsByKey));
+  const firstIncomplete = days.find((d) => !isDayCoreComplete(weekObj.week, d, logsByKey || {}));
   if (firstIncomplete) {
     return firstIncomplete.day_key;
   }

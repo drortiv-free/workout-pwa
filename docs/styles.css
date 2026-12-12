@@ -13,7 +13,7 @@
   --text-body: #cbd5e1;
   --text-rx: #e2e8f0;
   --text-muted: #94a3b8;
-  --text-dim: #64748b;
+  --text-dim: #8294ad;
 
   --primary: #38bdf8;
   --primary-fg: #082f49;
@@ -525,7 +525,7 @@ button {
 .kpi-pill {
   font-size: 0.8rem;
   font-weight: 700;
-  color: var(--green);
+  color: var(--green-text);
   background: var(--green-bg);
   border: 1px solid var(--green-border);
   padding: 4px 10px;
@@ -618,7 +618,7 @@ button {
 .chip-sm[aria-pressed="true"] {
   background: var(--amber-bg);
   border-color: var(--amber);
-  color: #fde68a;
+  color: var(--amber-text);
 }
 
 .timer-presets {
@@ -641,7 +641,7 @@ button {
 
 .timer-preset-btn.active {
   border-color: var(--primary);
-  background: rgba(56, 189, 248, 0.18);
+  background: var(--primary-soft-bg);
 }
 
 .timer-readout-wrap {
@@ -718,10 +718,6 @@ button {
 
 .block-card.is-done {
   border-color: var(--green-border);
-}
-
-.block-card.is-opt-collapsed .block-body {
-  display: none;
 }
 
 .block-header {
@@ -821,14 +817,6 @@ button {
   border: 1px solid var(--amber-border);
   color: var(--amber-text);
   font-size: 0.86rem;
-}
-
-.alt-swap-toggle {
-  align-self: flex-start;
-  font-size: 0.8rem;
-  color: var(--amber);
-  font-weight: 600;
-  padding: 2px 0;
 }
 
 /* Exercise / Wave Item */
@@ -1364,7 +1352,8 @@ button {
   position: sticky;
   top: 0;
   z-index: 120;
-  background: var(--green-bg);
+  /* Opaque surface: sticky banner must not let page text bleed through */
+  background: #0d2b25;
   border-bottom: 1px solid var(--green-border);
   color: var(--green-text);
   padding: calc(10px + env(safe-area-inset-top)) 14px 10px;
@@ -1451,7 +1440,7 @@ button {
 
 .hr-kpi-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(76px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(68px, 1fr));
   gap: 6px;
 }
 
@@ -1589,6 +1578,7 @@ button {
   display: block;
   width: 100%;
   height: auto;
+  aspect-ratio: 400 / 185;
   overflow: visible;
 }
 
@@ -1615,10 +1605,6 @@ button {
   fill: var(--amber-text);
   font-size: 11px;
   font-weight: 700;
-}
-
-:root[data-theme="light"] .hr-metcon-label {
-  fill: var(--amber-text);
 }
 
 .hr-area-path {
@@ -1720,7 +1706,7 @@ button {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 8px 16px;
+  padding: 8px 0;
   border-bottom: 1px solid var(--border);
   flex-wrap: wrap;
 }
@@ -1772,4 +1758,44 @@ button {
 .hr-picker-empty {
   padding: 20px 8px;
   text-align: center;
+}
+
+:root[data-theme="light"] .hr-auth-banner {
+  background: #ecfdf5;
+}
+
+/* Screen-reader-only label text */
+.visually-hidden {
+  position: absolute !important;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Deferred service-worker update prompt (shown instead of reloading mid-workout) */
+.update-banner {
+  position: fixed;
+  left: 50%;
+  bottom: calc(16px + env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  z-index: 200;
+  max-width: calc(100vw - 32px);
+}
+
+.update-banner-btn {
+  min-height: 44px;
+  padding: 10px 18px;
+  border-radius: 999px;
+  border: 1px solid var(--primary-soft-border);
+  background: var(--toast-bg);
+  color: var(--toast-fg);
+  font-size: 0.88rem;
+  font-weight: 600;
+  box-shadow: var(--shadow);
+  cursor: pointer;
 }
