@@ -1,0 +1,8 @@
+#!/usr/bin/env sh
+set -eu
+
+HOOK_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
+# shellcheck source=_common.sh
+. "$HOOK_DIR/_common.sh"
+
+exec "$NODE_BIN" "$REPO_ROOT/scripts/check.mjs" pre-push

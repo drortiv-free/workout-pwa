@@ -1,0 +1,20 @@
+{
+  "name": "workout-coach-pwa",
+  "version": "1.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-dependency, offline-first, bring-your-own-backend mobile workout PWA.",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node scripts/check.mjs test",
+    "check:syntax": "node scripts/check.mjs syntax",
+    "check:pii": "node scripts/check.mjs pii",
+    "check:precache": "node scripts/check.mjs precache",
+    "check:plan": "node scripts/check.mjs plan",
+    "check:pre-commit": "node scripts/check.mjs pre-commit",
+    "check:pre-push": "node scripts/check.mjs pre-push",
+    "setup:hooks": "node scripts/setup-hooks.mjs"
+  }
+}

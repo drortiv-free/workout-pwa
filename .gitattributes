@@ -1,0 +1,3 @@
+# Ensure POSIX git hooks always keep LF line endings on Windows checkouts
+.githooks/* text eol=lf
+*.sh text eol=lf
