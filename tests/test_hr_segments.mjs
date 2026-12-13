@@ -7,6 +7,7 @@ import {
   detectWorkoutSegments,
   extractConditioningBlocks,
   parsePrescribedDurationMin,
+  parsePrescribedIntervalRestSec,
 } from "../docs/src/hr/hr-segments.js";
 
 function makeBinnedCurve(minuteBlocks) {
@@ -332,4 +333,200 @@ test("detectWorkoutSegments handles standalone 20m aerobic EMOM, 2:00/2:00 inter
   const picked = detectWorkoutSegments(twoSess, { dayPlan: twoPlan, dayLogs: fakeLogs, hrZones: { hr_max: 176 } });
   assert.equal(picked.length, 1);
   assert.ok(picked[0].start_offset_sec >= 28 * 60, `Expected second stronger span, got start=${picked[0].start_offset_sec / 60}m`);
+});
+
+test("v2.2 interval formats: parsePrescribedDurationMin, parsePrescribedIntervalRestSec, and extractConditioningBlocks", () => {
+  // 1. Strip X:XX ON / Y:YY Rest (and work/rest + pyramid ON / Rest) without grabbing per-bout work times
+  assert.equal(parsePrescribedDurationMin("4 Rds (1:30 ON / 0:45 Rest = 8:15): 10 cal Echo Bike"), 8);
+  assert.equal(parsePrescribedDurationMin("3 rounds (4:00 ON / 1:30 Rest = 15:00 clock): Buy-In"), 15);
+  assert.equal(parsePrescribedDurationMin("4 rounds (3:00 ON / 1:20 Rest = 16:00 clock): Buy-In"), 16);
+  assert.equal(parsePrescribedDurationMin("2 x (5:00 ON / 2:30 Rest = 12:30 clock): Buy-In 32 cal BikeErg"), 13);
+  assert.equal(parsePrescribedDurationMin("4 sets: 4:00 ON / 1:30 Rest"), null);
+  assert.equal(parsePrescribedDurationMin("2 x (5:00 ON / 2:30–3:00 Rest)"), null);
+  assert.equal(
+    parsePrescribedDurationMin("5 Pyramid Intervals (1:00 - 2:00 - 3:00 - 2:00 - 1:00 ON / 1:00 Rest between = 13:00 clock)"),
+    13
+  );
+  assert.equal(parsePrescribedDurationMin("2 x 7:00 AMRAP (3:00 Rest between = 17:00 clock)"), 17);
+  assert.equal(parsePrescribedDurationMin("3 x 4:00 AMRAP / 1:00 Rest (14:00 clock)"), 14);
+  assert.equal(parsePrescribedDurationMin("E3:30MOM x 4 (14:00, ~2:25 work / 1:05 rest)"), 14);
+  assert.equal(parsePrescribedDurationMin("E4MOM x 4 (16:00, ~2:55 work / 1:05 rest)"), 16);
+  assert.equal(parsePrescribedDurationMin("E3MOM x 5 (15:00)"), 15);
+  assert.equal(parsePrescribedDurationMin("5. [OPT] Buy-In 8:15 Intervals + Pull-Aparts (12m total)"), 8);
+  assert.equal(parsePrescribedDurationMin("4 rounds (1:30 Rest between rounds, ~2:35/rd = ~15m total)"), 15);
+  assert.equal(parsePrescribedDurationMin("5 rounds (1:30 Rest between rounds, est. 18:10-19:10)"), 18);
+  assert.equal(parsePrescribedDurationMin("15:00 AMRAP Ladder: 10 Shuttle Runs (1 rep = 10m one-way)"), 15);
+  assert.equal(parsePrescribedDurationMin("Back Squat · Rest 2:30-3:00"), null);
+
+  // 2. parsePrescribedIntervalRestSec extracts intra-interval rest while ignoring post-workout rest
+  assert.equal(parsePrescribedIntervalRestSec("4 Rds (1:30 ON / 0:45 Rest = 8:15)"), 45);
+  assert.equal(parsePrescribedIntervalRestSec("2 x (5:00 ON / 2:30 Rest = 12:30 clock)"), 150);
+  assert.equal(parsePrescribedIntervalRestSec("2 x (5:00 ON / 2:30–3:00 Rest)"), 180);
+  assert.equal(parsePrescribedIntervalRestSec("2 x 7:00 AMRAP (3:00 Rest between = 17:00 clock)"), 180);
+  assert.equal(parsePrescribedIntervalRestSec("2 Blocks (Rest 2:30-3:00 between blocks)"), 180);
+  assert.equal(parsePrescribedIntervalRestSec("3 x 4:00 AMRAP / 1:00 Rest (14:00 clock)"), 60);
+  assert.equal(parsePrescribedIntervalRestSec("2x7m HSW & Ski, 3:00 rest"), 180);
+  assert.equal(parsePrescribedIntervalRestSec("For Time (15:00 cap): 90 cal Ski. After finishing: 2:00 Rest."), null);
+  assert.equal(parsePrescribedIntervalRestSec("Back Squat 4x4 · Rest 3:00"), null);
+
+  // 3. extractConditioningBlocks recognizes e3mom, e4mom, e3:30, buy-in, ladder, fight gone, ON / Rest — and excludes WL waves
+  const dayPlan = {
+    blocks: [
+      {
+        block_key: "1",
+        title: "1. Classic Clean & Split Jerk",
+        format: "wave",
+        items: [{ exercise: "Classic Clean & Split Jerk", display_title: "Classic Clean & Split Jerk · E2:15MOM" }],
+      },
+      { block_key: "2", title: "2. E3MOM x 5 (15:00)", format: "notes_block", items: [] },
+      { block_key: "3", title: "3. E4MOM Engine (16:00)", format: "notes_block", items: [] },
+      { block_key: "4", title: "4. E3:30 Strict Skill (14:00)", format: "notes_block", items: [] },
+      {
+        block_key: "5",
+        title: "5. Buy-In Bike & RMU",
+        format: "notes_block",
+        items: [{ exercise: "2 x (5:00 ON / 2:30 Rest = 12:30 clock): Buy-In 32 cal BikeErg", display_title: "" }],
+      },
+      { block_key: "6", title: "6. Row & Box Ladder (10m)", format: "notes_block", items: [] },
+      { block_key: "7", title: "7. Fight Gone Smart (17:00 clock)", format: "notes_block", items: [] },
+      {
+        block_key: "8",
+        title: "8. Work/Rest Piece",
+        format: "notes_block",
+        items: [{ exercise: "4 Rds (1:30 ON / 0:45 Rest = 8:15): Echo + WB", display_title: "" }],
+      },
+    ],
+  };
+
+  const blocks = extractConditioningBlocks(dayPlan);
+  assert.deepEqual(
+    blocks.map((b) => b.block_key),
+    ["2", "3", "4", "5", "6", "7", "8"],
+    "Expected all v2.2 conditioning formats detected and WL wave block excluded"
+  );
+  const byKey = Object.fromEntries(blocks.map((b) => [b.block_key, b]));
+  assert.equal(byKey["2"].is_interval, true);
+  assert.equal(byKey["2"].prescribed_min, 15);
+  assert.equal(byKey["3"].is_interval, true);
+  assert.equal(byKey["3"].prescribed_min, 16);
+  assert.equal(byKey["4"].is_interval, true);
+  assert.equal(byKey["4"].prescribed_min, 14);
+  assert.equal(byKey["5"].is_interval, true);
+  assert.equal(byKey["5"].interval_rest_sec, 150);
+  assert.equal(byKey["5"].prescribed_min, 13);
+  assert.equal(byKey["6"].is_interval, false);
+  assert.equal(byKey["6"].prescribed_min, 10);
+  assert.equal(byKey["7"].is_interval, true);
+  assert.equal(byKey["7"].prescribed_min, 17);
+  assert.equal(byKey["8"].is_interval, true);
+  assert.equal(byKey["8"].interval_rest_sec, 45);
+  assert.equal(byKey["8"].prescribed_min, 8);
+});
+
+test("detectWorkoutSegments bridges up to 180s inter-block rest valleys when interval specifies 2:30-3:00 rest", () => {
+  // 1. 2 x 7:00 AMRAP with a full 3:00 (180s) low-HR rest valley inside a 70m hybrid session
+  //    Prior 35m has 45s lifting spikes (144 bpm) separated by 2:45 rests -> must NOT bleed into Metcon!
+  const twoBySevenCurve = makeBinnedCurve([
+    [35, (i) => (i % 14 < 3 ? 144 : 104)], // 45s lifting bouts @ 144 + 2:45 rest @ 104
+    [5, 104], // 5m transition before Metcon
+    [7, (i) => 146 + Math.round((i / 28) * 14)], // 40-47m AMRAP #1 (146..160 bpm)
+    [3, 108], // 47-50m full 3:00 (180s) inter-block rest valley!
+    [7, (i) => 150 + Math.round((i / 28) * 16)], // 50-57m AMRAP #2 (150..166 bpm)
+    [13, 106], // cooldown
+  ]);
+  const sess2x7 = {
+    hr_workout_id: "gh:2x7-3m-rest",
+    duration_sec: twoBySevenCurve.length * 15,
+    sample_step_sec: 15,
+    hr_samples: twoBySevenCurve,
+  };
+  const plan2x7 = {
+    blocks: [
+      { block_key: "1", title: "1. Hang Clean & Jerk", format: "wave", items: [] },
+      {
+        block_key: "4",
+        title: "4. Multi-AMRAP Skill Metcon",
+        format: "interval",
+        items: [{ exercise: "2 x 7:00 AMRAP (3:00 Rest between = 17:00 clock): HSW + RMU + Ski", display_title: "" }],
+      },
+    ],
+  };
+
+  const bridged2x7 = detectWorkoutSegments(sess2x7, { dayPlan: plan2x7, hrZones: { hr_max: 176 } });
+  assert.equal(bridged2x7.length, 1);
+  assert.equal(bridged2x7[0].linked_block_key, "4");
+  assert.equal(bridged2x7[0].confidence, "high");
+  assert.ok(
+    bridged2x7[0].start_offset_sec >= 39 * 60 && bridged2x7[0].start_offset_sec <= 41 * 60,
+    `Expected start ~40m (without absorbing lifting set), got ${bridged2x7[0].start_offset_sec / 60}m`
+  );
+  assert.ok(
+    bridged2x7[0].duration_sec >= 16 * 60 && bridged2x7[0].duration_sec <= 18 * 60,
+    `Expected bridged ~17m duration, got ${bridged2x7[0].duration_sec / 60}m`
+  );
+
+  // Without a 2:30-3:00 rest specification (e.g. standard 1:00 rest interval), 180s valley MUST NOT bridge
+  const shortRestPlan = {
+    blocks: [
+      {
+        block_key: "4",
+        title: "4. Intervals (1:00 Rest between)",
+        format: "interval",
+        items: [{ exercise: "4 x 3:00 AMRAP / 1:00 Rest (15:00 clock)", display_title: "" }],
+      },
+    ],
+  };
+  const unbridged = detectWorkoutSegments(sess2x7, { dayPlan: shortRestPlan, hrZones: { hr_max: 176 } });
+  assert.equal(unbridged.length, 1);
+  assert.ok(
+    unbridged[0].duration_sec <= 8 * 60,
+    `Expected unbridged single ~7m bout when plan does not specify 2:30-3:00 rest, got ${unbridged[0].duration_sec / 60}m`
+  );
+
+  // 2. 2 x (5:00 ON / 2:30 Rest = 12:30 clock) Buy-In skill-under-fatigue curve (moderate RPE 7.5, p20 inside rest)
+  const twoByFiveCurve = makeBinnedCurve([
+    [35, 106],
+    [5, (i) => 132 + Math.round((i / 20) * 14)], // 35-40m Block #1 (132..146 bpm)
+    [2.5, 108], // 40-42.5m 2:30 (150s) rest valley (exactly 20% of 12.5m span!)
+    [5, (i) => 136 + Math.round((i / 20) * 14)], // 42.5-47.5m Block #2 (136..150 bpm)
+    [10, 105],
+  ]);
+  const plan2x5 = {
+    blocks: [
+      {
+        block_key: "4",
+        title: "4. Buy-In Bike + Goblet & RMU",
+        format: "notes_block",
+        items: [{ exercise: "2 x (5:00 ON / 2:30 Rest = 12:30 clock): Buy-In 32 cal BikeErg + AMRAP", display_title: "" }],
+      },
+    ],
+  };
+  const bridged2x5 = detectWorkoutSegments(
+    { hr_workout_id: "gh:2x5-230-rest", duration_sec: twoByFiveCurve.length * 15, sample_step_sec: 15, hr_samples: twoByFiveCurve },
+    { dayPlan: plan2x5, hrZones: { hr_max: 176 } }
+  );
+  assert.equal(bridged2x5.length, 1);
+  assert.equal(bridged2x5[0].linked_block_key, "4");
+  assert.ok(
+    bridged2x5[0].duration_sec >= 11.5 * 60 && bridged2x5[0].duration_sec <= 13.5 * 60,
+    `Expected bridged ~12.5m duration, got ${bridged2x5[0].duration_sec / 60}m`
+  );
+
+  // 3. Even with 3:00 rest declared, a 210s (3:30) valley exceeds the 180s cap and MUST NOT bridge
+  const overCapCurve = makeBinnedCurve([
+    [30, 104],
+    [7, 152],
+    [3.5, 106], // 210s > 180s cap!
+    [7, 158],
+    [10, 105],
+  ]);
+  const unbridgedOverCap = detectWorkoutSegments(
+    { hr_workout_id: "gh:over-180s", duration_sec: overCapCurve.length * 15, sample_step_sec: 15, hr_samples: overCapCurve },
+    { dayPlan: plan2x7, hrZones: { hr_max: 176 } }
+  );
+  assert.equal(unbridgedOverCap.length, 1);
+  assert.ok(
+    unbridgedOverCap[0].duration_sec <= 8 * 60,
+    `Expected >180s valley (210s) to stay unbridged, got ${unbridgedOverCap[0].duration_sec / 60}m`
+  );
 });
