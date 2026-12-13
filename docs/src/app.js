@@ -20,7 +20,13 @@ import {
   exerciseLogKey,
   extractTargetFillValue,
 } from "./logging.js";
-import { createTimerEngine, playToneBurst, TIMER_PRESETS, unlockAudio } from "./timer.js";
+import {
+  createTimerEngine,
+  deriveDayTimerPresets,
+  playToneBurst,
+  TIMER_PRESETS,
+  unlockAudio,
+} from "./timer.js";
 import { getDefaultHrAdapterId, getHrAdapter, listHrAdapters } from "./hr/hr-registry.js";
 import { applyManualMetconSegment, detectWorkoutSegments } from "./hr/hr-segments.js";
 import { buildHrChartModel, getPrimaryMetconSegment, renderHrCard, renderHrPickerModalBody } from "./hr/hr-view.js";
@@ -46,7 +52,9 @@ const ui = {
   notesExpanded: false,
   timerInterval: null,
   lastTimerRound: null,
+  lastTimerPhaseIndex: null,
   lastTimerFinished: false,
+  dayTimerPresets: [],
   wakeLockEnabled: false,
   wakeLockSentinel: null,
   toastTimer: null,
@@ -87,7 +95,12 @@ const el = {
   dayContent: document.getElementById("day-content"),
 
   timerDrawer: document.getElementById("timer-drawer"),
+  timerWorkoutLabel: document.getElementById("timer-workout-label"),
+  timerWorkoutWrap: document.getElementById("timer-workout-wrap"),
+  timerWorkoutPresets: document.getElementById("timer-workout-presets"),
   timerPresets: document.getElementById("timer-presets"),
+  timerContext: document.getElementById("timer-context"),
+  timerPhasePill: document.getElementById("timer-phase-pill"),
   timerReadout: document.getElementById("timer-readout"),
   timerSub: document.getElementById("timer-sub"),
   timerStartBtn: document.getElementById("timer-start-btn"),
@@ -463,7 +476,11 @@ function renderDayContent(state, weekObj, dayObj, meta, logsByKey, { expressMode
     </section>
   `);
 
-  // 2. Workout Blocks
+  // 2. Workout Blocks + Coordinated Day Timer Presets
+  const dayTimerPresets = deriveDayTimerPresets(dayObj);
+  ui.dayTimerPresets = dayTimerPresets;
+  const timerByBlockKey = new Map(dayTimerPresets.map((p) => [p.sourceBlockKey, p]));
+
   const hiddenOptBlocks = [];
   for (const blk of dayObj.blocks || []) {
     const isOpt = String(blk.tag || "CORE").toUpperCase() === "OPT";
@@ -471,7 +488,8 @@ function renderDayContent(state, weekObj, dayObj, meta, logsByKey, { expressMode
       hiddenOptBlocks.push(blk);
       continue;
     }
-    parts.push(renderBlockCard(weekObj, dayObj, blk, meta, logsByKey, { altMode }));
+    const blockTimer = timerByBlockKey.get(String(blk.block_key || "")) || null;
+    parts.push(renderBlockCard(weekObj, dayObj, blk, meta, logsByKey, { altMode, blockTimer }));
   }
 
   if (hiddenOptBlocks.length > 0) {
@@ -512,9 +530,12 @@ function renderDayContent(state, weekObj, dayObj, meta, logsByKey, { expressMode
   parts.push(renderCheckinCard(weekObj, dayObj, meta, logsByKey));
 
   el.dayContent.innerHTML = parts.join("");
+  if (el.timerDrawer && !el.timerDrawer.classList.contains("hidden")) {
+    renderTimerPresets();
+  }
 }
 
-function renderBlockCard(weekObj, dayObj, blk, meta, logsByKey, { altMode }) {
+function renderBlockCard(weekObj, dayObj, blk, meta, logsByKey, { altMode, blockTimer = null }) {
   const bKey = blockLogKey(weekObj.week, dayObj.day_key, blk.block_key);
   const bLog = logsByKey[bKey];
   const isDone = Boolean(bLog && bLog.done === true);
@@ -538,6 +559,15 @@ function renderBlockCard(weekObj, dayObj, blk, meta, logsByKey, { altMode }) {
           <div class="block-badges">
             <span class="badge ${isOpt ? "badge-opt" : "badge-core"}">${isOpt ? "OPT" : "CORE"}</span>
             ${formatLabel ? `<span class="badge badge-format">${esc(formatLabel)}</span>` : ""}
+            ${
+              blockTimer
+                ? `<button type="button" class="block-timer-chip" data-action="load-block-timer" data-block-key="${esc(
+                    blk.block_key
+                  )}" aria-label="Load timer ${esc(blockTimer.label)} for ${esc(blk.title)}" title="Load timer for this block">⏱ ${esc(
+                    blockTimer.label
+                  )}</button>`
+                : ""
+            }
           </div>
           <h3 class="block-title">${esc(blk.title)}</h3>
         </div>
@@ -1340,6 +1370,25 @@ function updateHrChartScrub(chartWrap, clientX) {
 function renderTimerPresets() {
   const mode = timer.getMode();
   const cur = timer.getPreset();
+
+  const dayPresets = Array.isArray(ui.dayTimerPresets) ? ui.dayTimerPresets : [];
+  if (el.timerWorkoutLabel) {
+    el.timerWorkoutLabel.textContent = dayPresets.length > 0 ? "This Workout" : "Workout Timer";
+  }
+  if (el.timerWorkoutWrap && el.timerWorkoutPresets) {
+    el.timerWorkoutWrap.classList.toggle("hidden", dayPresets.length === 0);
+    el.timerWorkoutPresets.innerHTML = dayPresets
+      .map(
+        (p) =>
+          `<button type="button" class="timer-workout-btn ${p.id === cur.id ? "active" : ""}" data-workout-block-key="${esc(
+            p.sourceBlockKey
+          )}" title="${esc(p.blockTitle || p.label)}">${p.shortPrefix ? `${esc(p.shortPrefix)} · ` : ""}${esc(
+            p.label
+          )}</button>`
+      )
+      .join("");
+  }
+
   document.querySelectorAll(".timer-mode-btn").forEach((b) => {
     const active = b.dataset.timerMode === mode;
     b.classList.toggle("active", active);
@@ -1355,6 +1404,33 @@ function renderTimerPresets() {
     .join("");
 }
 
+function openAndLoadBlockTimer(blockKey) {
+  const preset = (ui.dayTimerPresets || []).find((p) => p.sourceBlockKey === String(blockKey || ""));
+  if (!preset) return;
+
+  el.timerDrawer.classList.remove("hidden");
+  el.btnTimerToggle.classList.add("active");
+  el.btnTimerToggle.setAttribute("aria-expanded", "true");
+
+  const snap = timer.getSnapshot();
+  const sameBlockAlreadyRunning = snap.running && snap.preset && snap.preset.id === preset.id;
+  if (!sameBlockAlreadyRunning) {
+    timer.loadPreset(preset);
+    stopTimerTicker();
+    ui.lastTimerRound = null;
+    ui.lastTimerPhaseIndex = null;
+    ui.lastTimerFinished = false;
+  } else {
+    ensureTimerTicker();
+  }
+
+  renderTimerPresets();
+  tickTimerUi();
+  if (typeof el.timerDrawer.scrollIntoView === "function") {
+    el.timerDrawer.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+}
+
 function stopTimerTicker() {
   if (ui.timerInterval) {
     clearInterval(ui.timerInterval);
@@ -1367,10 +1443,40 @@ function tickTimerUi() {
   el.timerReadout.textContent = snap.displayClock;
   el.timerSub.textContent = snap.subtitle;
   el.timerStartBtn.textContent = snap.running ? "Pause" : snap.finished ? "Restart" : "Start";
+
+  if (el.timerContext) {
+    const ctxTitle = snap.preset && snap.preset.blockTitle ? snap.preset.blockTitle : "";
+    el.timerContext.textContent = ctxTitle;
+    el.timerContext.classList.toggle("hidden", !ctxTitle);
+  }
+
+  if (el.timerPhasePill) {
+    const showPhase = snap.mode === "interval" || (snap.mode === "for_time" && (snap.running || snap.finished));
+    el.timerPhasePill.classList.toggle("hidden", !showPhase);
+    el.timerPhasePill.classList.toggle("phase-work", showPhase && snap.phaseKind === "work");
+    el.timerPhasePill.classList.toggle("phase-rest", showPhase && snap.phaseKind === "rest");
+    if (showPhase) {
+      el.timerPhasePill.textContent = snap.phaseLabel || (snap.phaseKind === "rest" ? "REST" : "WORK");
+    }
+  }
+
   el.timerDrawer.classList.toggle("timer-done", snap.finished);
+  el.timerDrawer.classList.toggle("timer-phase-work", !snap.finished && snap.running && snap.phaseKind === "work");
+  el.timerDrawer.classList.toggle("timer-phase-rest", !snap.finished && snap.running && snap.phaseKind === "rest");
 
   if (snap.mode === "emom" && snap.running && ui.lastTimerRound !== null && snap.currentRound !== ui.lastTimerRound) {
     playToneBurst(1, 740);
+  } else if (
+    snap.mode === "interval" &&
+    snap.running &&
+    ui.lastTimerPhaseIndex !== null &&
+    snap.phaseIndex !== ui.lastTimerPhaseIndex
+  ) {
+    if (snap.phaseKind === "rest") {
+      playToneBurst(1, 520);
+    } else {
+      playToneBurst(2, 880);
+    }
   }
   if (snap.finished && !ui.lastTimerFinished) {
     playToneBurst(3, 980);
@@ -1380,6 +1486,7 @@ function tickTimerUi() {
     stopTimerTicker();
   }
   ui.lastTimerRound = snap.currentRound;
+  ui.lastTimerPhaseIndex = snap.phaseIndex;
   ui.lastTimerFinished = snap.finished;
 }
 
@@ -1495,11 +1602,20 @@ document.querySelectorAll(".timer-mode-btn").forEach((btn) => {
     timer.setMode(btn.dataset.timerMode);
     stopTimerTicker();
     ui.lastTimerRound = null;
+    ui.lastTimerPhaseIndex = null;
     ui.lastTimerFinished = false;
     renderTimerPresets();
     tickTimerUi();
   });
 });
+
+if (el.timerWorkoutPresets) {
+  el.timerWorkoutPresets.addEventListener("click", (ev) => {
+    const btn = ev.target.closest("[data-workout-block-key]");
+    if (!btn) return;
+    openAndLoadBlockTimer(btn.dataset.workoutBlockKey);
+  });
+}
 
 el.timerPresets.addEventListener("click", (ev) => {
   const btn = ev.target.closest("[data-preset-id]");
@@ -1507,6 +1623,7 @@ el.timerPresets.addEventListener("click", (ev) => {
   timer.setPreset(btn.dataset.presetId);
   stopTimerTicker();
   ui.lastTimerRound = null;
+  ui.lastTimerPhaseIndex = null;
   ui.lastTimerFinished = false;
   renderTimerPresets();
   tickTimerUi();
@@ -1520,6 +1637,8 @@ el.timerStartBtn.addEventListener("click", () => {
     stopTimerTicker();
   } else {
     ui.lastTimerFinished = false;
+    ui.lastTimerRound = snap.currentRound;
+    ui.lastTimerPhaseIndex = snap.phaseIndex;
     timer.start();
     ensureTimerTicker();
   }
@@ -1530,6 +1649,7 @@ el.timerResetBtn.addEventListener("click", () => {
   timer.reset();
   stopTimerTicker();
   ui.lastTimerRound = null;
+  ui.lastTimerPhaseIndex = null;
   ui.lastTimerFinished = false;
   tickTimerUi();
 });
@@ -1564,6 +1684,8 @@ el.dayContent.addEventListener("click", async (ev) => {
       }),
       { immediate: true }
     );
+  } else if (action === "load-block-timer") {
+    openAndLoadBlockTimer(target.dataset.blockKey);
   } else if (action === "toggle-cue") {
     const cid = target.dataset.cueId;
     if (ui.expandedCues.has(cid)) ui.expandedCues.delete(cid);

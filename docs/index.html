@@ -95,18 +95,28 @@
 
       <!-- Collapsible Built-In Timer Drawer -->
       <section id="timer-drawer" class="timer-drawer hidden" aria-label="Workout timer">
-        <div class="timer-top">
-          <div class="timer-modes" role="tablist" aria-label="Timer mode">
-            <button type="button" class="timer-mode-btn active" role="tab" aria-selected="true" data-timer-mode="rest">Rest</button>
-            <button type="button" class="timer-mode-btn" role="tab" aria-selected="false" data-timer-mode="emom">EMOM</button>
-            <button type="button" class="timer-mode-btn" role="tab" aria-selected="false" data-timer-mode="amrap">AMRAP</button>
-          </div>
+        <div class="timer-header-row">
+          <div id="timer-workout-label" class="timer-workout-label">This Workout</div>
           <button type="button" id="timer-wakelock" class="chip-sm" aria-pressed="false" title="Keep screen awake">☀ Wake</button>
+        </div>
+
+        <div id="timer-workout-wrap" class="timer-workout-wrap hidden">
+          <div id="timer-workout-presets" class="timer-workout-presets"></div>
+        </div>
+
+        <div class="timer-modes" role="tablist" aria-label="Timer mode">
+          <button type="button" class="timer-mode-btn active" role="tab" aria-selected="true" data-timer-mode="rest">Rest</button>
+          <button type="button" class="timer-mode-btn" role="tab" aria-selected="false" data-timer-mode="emom">EMOM</button>
+          <button type="button" class="timer-mode-btn" role="tab" aria-selected="false" data-timer-mode="interval">Interval</button>
+          <button type="button" class="timer-mode-btn" role="tab" aria-selected="false" data-timer-mode="amrap">AMRAP</button>
+          <button type="button" class="timer-mode-btn" role="tab" aria-selected="false" data-timer-mode="for_time">For Time</button>
         </div>
 
         <div id="timer-presets" class="timer-presets"></div>
 
         <div class="timer-readout-wrap">
+          <div id="timer-context" class="timer-context hidden"></div>
+          <div id="timer-phase-pill" class="timer-phase-pill hidden"></div>
           <div id="timer-readout" class="timer-readout" role="timer" aria-live="off">01:30</div>
           <div id="timer-sub" class="timer-sub">Ready</div>
         </div>

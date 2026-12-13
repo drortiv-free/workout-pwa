@@ -1,4 +1,4 @@
-const CACHE_NAME = "workout-pwa-shell-v5";
+const CACHE_NAME = "workout-pwa-shell-v6";
 const NETWORK_TIMEOUT_MS = 1800;
 const PRECACHE_ASSETS = [
   "./",
