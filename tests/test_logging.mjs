@@ -6,7 +6,10 @@ import {
   buildCheckinLogRecord,
   buildExerciseLogRecord,
   computeReadinessBadge,
+  displayLoadInputValue,
   extractTargetFillValue,
+  formatStoredLoad,
+  parseLoadInputConfig,
 } from "../docs/src/logging.js";
 
 const CHECKIN_SCHEMA = {
@@ -90,4 +93,37 @@ test("appendQuickTag dedupes on whole tokens, not substrings", () => {
   // regex metacharacters in tags are treated literally
   assert.equal(appendQuickTag("Axial: M (x2)", "Axial: M (x2)"), "Axial: M (x2)");
   assert.equal(appendQuickTag("Axial: MM", "Axial: M"), "Axial: MM | Axial: M");
+});
+
+test("parseLoadInputConfig puts Bar+ and + outside input with decimal pad and switches text loads to text pad", () => {
+  const landmine = parseLoadInputConfig("Bar+12.5", "kg");
+  assert.equal(landmine.prefix, "Bar +");
+  assert.equal(landmine.storePrefix, "Bar+");
+  assert.equal(landmine.inputMode, "decimal");
+  assert.equal(landmine.placeholder, "12.5");
+  assert.equal(landmine.fillDisplay, "12.5");
+  assert.equal(landmine.fillStore, "Bar+12.5");
+  assert.equal(displayLoadInputValue("Bar+12.5", "Bar+"), "12.5");
+  assert.equal(formatStoredLoad("15", "Bar+"), "Bar+15");
+  assert.equal(formatStoredLoad("", "Bar+"), "");
+  assert.equal(extractTargetFillValue("Bar+12.5"), "Bar+12.5");
+
+  const wpu = parseLoadInputConfig("+20–22.5", "kg");
+  assert.equal(wpu.prefix, "+");
+  assert.equal(wpu.storePrefix, "+");
+  assert.equal(wpu.inputMode, "decimal");
+  assert.equal(wpu.fillDisplay, "20");
+  assert.equal(wpu.fillStore, "+20");
+  assert.equal(displayLoadInputValue("+25", "+"), "25");
+  assert.equal(formatStoredLoad("25", "+"), "+25");
+
+  const pinLoad = parseLoadInputConfig("Mod (+1 pin)", "kg");
+  assert.equal(pinLoad.inputMode, "text");
+  assert.equal(pinLoad.prefix, "");
+  assert.equal(pinLoad.fillStore, "");
+
+  const perHand = parseLoadInputConfig("20–22.5/hand", "kg");
+  assert.equal(perHand.inputMode, "decimal");
+  assert.equal(perHand.suffix, "kg/hand");
+  assert.equal(perHand.fillStore, "20");
 });

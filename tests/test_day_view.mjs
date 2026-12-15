@@ -10,6 +10,7 @@ import {
   resolveDefaultDayKey,
   shouldShowAltToggle,
   shouldShowExpressToggle,
+  splitCueSummaryAndDetails,
 } from "../docs/src/day-view.js";
 import { localDemoDateIso, localDemoProvider } from "../docs/src/providers/local-demo.js";
 import fs from "node:fs";
@@ -228,4 +229,13 @@ test("formatExerciseDisplay separates condition, bold exercise name, sets×reps@
   );
   assert.deepEqual(classifyDisplayBullet("  ◦ 20-15-10 cal Bike"), { kind: "sub", text: "20-15-10 cal Bike" });
   assert.deepEqual(classifyDisplayBullet("• 3 Rounds For Time:"), { kind: "head", text: "3 Rounds For Time" });
+
+  // Two-tier cue splitter keeps 1-line gym cues (incl. Rest) visible and moves meta/express/history to Details
+  const split = splitCueSummaryAndDetails(
+    "15-30° · 2110 tempo · assisted liftoff · progressed from W1 4×6 @ 70 kg · FBB Track W2/3 · Express: trim 1 set · Rest 90s"
+  );
+  assert.equal(split.shortCue, "15-30° · 2110 tempo · Rest 90s");
+  assert.ok(split.extraDetails.includes("progressed from W1"));
+  assert.ok(split.extraDetails.includes("Express: trim 1 set"));
+  assert.ok(split.extraDetails.includes("assisted liftoff"));
 });

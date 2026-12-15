@@ -19,8 +19,11 @@ import {
   buildExerciseLogRecord,
   checkinLogKey,
   computeReadinessBadge,
+  displayLoadInputValue,
   exerciseLogKey,
   extractTargetFillValue,
+  formatStoredLoad,
+  parseLoadInputConfig,
 } from "./logging.js";
 import {
   createTimerEngine,
@@ -537,6 +540,41 @@ function renderDayContent(state, weekObj, dayObj, meta, logsByKey, { expressMode
   }
 }
 
+function collectBlockNotesInfo(weekObj, dayObj, blk, logsByKey) {
+  const items = Array.isArray(blk.items) ? blk.items : [];
+  if (!items.length) return { targetRowIdx: 0, text: "", preview: "" };
+  const primary = items[0];
+  const primaryLog = logsByKey[exerciseLogKey(weekObj.week, dayObj.day_key, blk.block_key, primary.row_idx)] || {};
+  const primaryText = String(primaryLog.notes || "").trim();
+
+  // Gather any legacy notes stored on secondary rows so nothing is ever hidden
+  const otherNotes = [];
+  let fallbackRowIdx = primary.row_idx;
+  for (const it of items.slice(1)) {
+    const rec = logsByKey[exerciseLogKey(weekObj.week, dayObj.day_key, blk.block_key, it.row_idx)];
+    const txt = rec && rec.notes ? String(rec.notes).trim() : "";
+    if (txt) {
+      if (!primaryText && otherNotes.length === 0) fallbackRowIdx = it.row_idx;
+      otherNotes.push({ label: it.clean_name || it.display_title || it.exercise, text: txt });
+    }
+  }
+
+  if (primaryText) {
+    const combinedPreview = otherNotes.length
+      ? `${primaryText} · ${otherNotes.map((n) => `${n.label}: ${n.text}`).join(" · ")}`
+      : primaryText;
+    return { targetRowIdx: primary.row_idx, text: primaryText, preview: combinedPreview };
+  }
+  if (otherNotes.length === 1) {
+    return { targetRowIdx: fallbackRowIdx, text: otherNotes[0].text, preview: otherNotes[0].text };
+  }
+  if (otherNotes.length > 1) {
+    const preview = otherNotes.map((n) => `${n.label}: ${n.text}`).join(" · ");
+    return { targetRowIdx: primary.row_idx, text: "", preview };
+  }
+  return { targetRowIdx: primary.row_idx, text: "", preview: "" };
+}
+
 function renderBlockCard(weekObj, dayObj, blk, meta, logsByKey, { altMode, blockTimer = null }) {
   const bKey = blockLogKey(weekObj.week, dayObj.day_key, blk.block_key);
   const bLog = logsByKey[bKey];
@@ -548,14 +586,83 @@ function renderBlockCard(weekObj, dayObj, blk, meta, logsByKey, { altMode, block
       : "";
 
   const groups = groupBlockItems(blk.items || []);
-  const itemsHtml = groups
-    .map((grp) => renderItemGroup(weekObj, dayObj, blk, grp, meta, logsByKey))
-    .join("");
+  const isCompactList = groups.length >= 2 || (groups.length === 1 && groups[0].type === "wave");
+
+  // Collect block-level extra details (history, FBB track tags, Express trims, overflow cues)
+  const blockDetailEntries = [];
+  for (const it of blk.items || []) {
+    const fmt = formatExerciseDisplay(it, meta);
+    if (fmt.extraDetails) {
+      blockDetailEntries.push({
+        label: (blk.items || []).length > 1 ? fmt.name || it.exercise : "",
+        text: fmt.extraDetails,
+      });
+    }
+  }
+  const detailCueId = `blk|${weekObj.week}|${dayObj.day_key}|${blk.block_key}`;
+  const detailsOpen = ui.expandedCues.has(detailCueId);
+
+  const itemsHtml = isCompactList
+    ? `<div class="ex-group-list">${groups
+        .map((grp) => renderItemGroup(weekObj, dayObj, blk, grp, meta, logsByKey, { compactRow: true }))
+        .join("")}</div>`
+    : groups
+        .map((grp) => renderItemGroup(weekObj, dayObj, blk, grp, meta, logsByKey, { compactRow: false }))
+        .join("");
+
+  // Single shared block notes button + optional block-level Details toggle (zero per-exercise comment bloat!)
+  const notesInfo = collectBlockNotesInfo(weekObj, dayObj, blk, logsByKey);
+  const hasNotes = Boolean(notesInfo.preview);
+  const notesBtnLabel = hasNotes
+    ? notesInfo.preview
+    : (blk.items || []).length > 1
+    ? "✎ Block notes..."
+    : "✎ Tap to write notes...";
+  const showFooterNotes = (blk.items || []).length > 0;
+  const detailsBtnHtml = blockDetailEntries.length
+    ? `<button
+        type="button"
+        class="block-details-btn ${detailsOpen ? "is-open" : ""}"
+        data-action="toggle-cue"
+        data-cue-id="${esc(detailCueId)}"
+        aria-expanded="${detailsOpen}"
+      >${detailsOpen ? "Details ▴" : "Details ▾"}</button>`
+    : "";
+  const detailsDrawerHtml =
+    blockDetailEntries.length && detailsOpen
+      ? `<div class="block-details-drawer">${blockDetailEntries
+          .map(
+            (d) =>
+              `<div class="block-detail-row">${
+                d.label ? `<strong class="block-detail-label">${esc(d.label)}:</strong> ` : ""
+              }${esc(d.text)}</div>`
+          )
+          .join("")}</div>`
+      : "";
+
+  const footerHtml =
+    showFooterNotes || detailsBtnHtml
+      ? `<div class="block-footer-bar">
+          ${
+            showFooterNotes
+              ? `<button
+                  type="button"
+                  class="notes-trigger-btn ${hasNotes ? "has-notes" : ""}"
+                  data-action="open-ex-notes"
+                  data-block-key="${esc(blk.block_key)}"
+                  data-row-idx="${esc(notesInfo.targetRowIdx)}"
+                >${esc(notesBtnLabel)}</button>`
+              : ""
+          }
+          ${detailsBtnHtml}
+        </div>
+        ${detailsDrawerHtml}`
+      : "";
 
   const swapLabelRaw = (meta.alt_mode && meta.alt_mode.short_label) || "Alt";
 
   return `
-    <article class="block-card ${isDone ? "is-done" : ""}" data-block-key="${esc(blk.block_key)}">
+    <article class="block-card ${isDone ? "is-done" : ""} ${isCompactList ? "is-compact-multi" : ""}" data-block-key="${esc(blk.block_key)}">
       <div class="block-header">
         <div class="block-title-wrap">
           <div class="block-badges">
@@ -590,6 +697,7 @@ function renderBlockCard(weekObj, dayObj, blk, meta, logsByKey, { altMode, block
             : ""
         }
         ${itemsHtml}
+        ${footerHtml}
       </div>
     </article>
   `;
@@ -616,7 +724,7 @@ function renderBulletFlowLines(lines) {
     .join("");
 }
 
-function renderItemGroup(weekObj, dayObj, blk, grp, meta, logsByKey) {
+function renderItemGroup(weekObj, dayObj, blk, grp, meta, logsByKey, { compactRow = false } = {}) {
   if (grp.type === "wave") {
     const first = grp.items[0];
     const headerLines = (first.display_lines || []).map((ln, idx) =>
@@ -627,11 +735,13 @@ function renderItemGroup(weekObj, dayObj, blk, grp, meta, logsByKey) {
     const waveRowsHtml = grp.items
       .map((item) => renderExerciseControls(weekObj, dayObj, blk, item, meta, logsByKey, { compactWave: true }))
       .join("");
-    return `<div class="ex-item">${headerLines.join("")}${waveRowsHtml}</div>`;
+    return `<div class="ex-row ex-wave-wrap">${headerLines.join("")}${waveRowsHtml}</div>`;
   }
 
   const item = grp.items[0];
   const fmt = formatExerciseDisplay(item, meta);
+  const rowCls = compactRow ? "ex-row" : "ex-item";
+
   if (fmt.isBulletFlow) {
     const headerHtml = fmt.condition ? `<div class="ex-condition">${esc(fmt.condition)}</div>` : "";
     const bulletsHtml = renderBulletFlowLines(fmt.lines);
@@ -642,8 +752,8 @@ function renderItemGroup(weekObj, dayObj, blk, grp, meta, logsByKey) {
             ${fmt.rpeLabel ? `<span class="ex-rpe-badge">${esc(fmt.rpeLabel)}</span>` : ""}
           </div>`
         : "";
-    const noteHtml = fmt.explanation ? `<div class="ex-note-line">${esc(fmt.explanation)}</div>` : "";
-    return `<div class="ex-item">
+    const noteHtml = fmt.shortCue ? `<div class="ex-note-line">${esc(fmt.shortCue)}</div>` : "";
+    return `<div class="${rowCls}">
       ${headerHtml}
       <div class="ex-lines">${bulletsHtml}</div>
       ${rxStrip}
@@ -652,14 +762,14 @@ function renderItemGroup(weekObj, dayObj, blk, grp, meta, logsByKey) {
     </div>`;
   }
 
-  return `<div class="ex-item">
+  return `<div class="${rowCls}">
     ${fmt.condition ? `<div class="ex-condition">${esc(fmt.condition)}</div>` : ""}
     <div class="ex-headline">
       <span class="ex-name">${esc(fmt.name)}</span>
       ${fmt.rxInline ? `<span class="ex-rx-inline">${esc(fmt.rxInline)}</span>` : ""}
       ${fmt.rpeLabel ? `<span class="ex-rpe-badge">${esc(fmt.rpeLabel)}</span>` : ""}
     </div>
-    ${fmt.explanation ? `<div class="ex-note-line">${esc(fmt.explanation)}</div>` : ""}
+    ${fmt.shortCue ? `<div class="ex-note-line">${esc(fmt.shortCue)}</div>` : ""}
     ${renderExerciseControls(weekObj, dayObj, blk, item, meta, logsByKey, { compactWave: false, inlineRxRendered: true })}
   </div>`;
 }
@@ -675,9 +785,9 @@ function renderExerciseControls(
 ) {
   const exKey = exerciseLogKey(weekObj.week, dayObj.day_key, blk.block_key, item.row_idx);
   const exLog = logsByKey[exKey] || {};
-  const fillVal = extractTargetFillValue(item.target_load);
-  const hasNotes = Boolean(exLog.notes && exLog.notes.trim());
   const fmt = formatExerciseDisplay(item, meta);
+  const loadCfg = parseLoadInputConfig(item.target_load, meta.unit || "kg");
+  const loadInputVal = displayLoadInputValue(exLog.actual_load || "", loadCfg.storePrefix);
 
   let rxRowHtml = "";
   if (!inlineRxRendered) {
@@ -689,72 +799,64 @@ function renderExerciseControls(
       rxPills.push(`<span class="ex-rpe-badge">${esc(fmt.rpeLabel)}</span>`);
     }
     rxRowHtml = rxPills.length ? `<div class="ex-rx-row">${rxPills.join("")}</div>` : "";
-    if (fmt.explanation) {
-      rxRowHtml += `<div class="ex-note-line">${esc(fmt.explanation)}</div>`;
+    if (fmt.shortCue) {
+      rxRowHtml += `<div class="ex-note-line">${esc(fmt.shortCue)}</div>`;
     }
   }
 
-  // On wave items, show the shared Notes trigger only on the first row (mirrors visual Col J wave merge)
-  const showNotesBtn = !compactWave || item.wave_is_first;
   const hideNumericInputs = blk.format === "notes_block";
-
   const domRowKey = `${weekObj.week}-${dayObj.day_key}-${blk.block_key}-${item.row_idx}`.replace(/[^a-zA-Z0-9_-]/g, "_");
   const loadInputId = `log-load-${domRowKey}`;
   const effortInputId = `log-effort-${domRowKey}`;
+  const loadAria = `${fmt.name || item.exercise} actual ${meta.unit || "load"}`;
+  const effortAria = `${fmt.name || item.exercise} actual ${meta.effort_label || "RPE"}`;
 
   return `
     ${rxRowHtml}
     ${
       hideNumericInputs
         ? ""
-        : `<div class="log-inputs-row">
-      <div class="mini-field">
-        <label for="${esc(loadInputId)}">Actual ${esc(meta.unit)}</label>
+        : `<div class="log-inputs-row ${loadCfg.fillStore ? "" : "no-fill"}">
+      <div class="input-chip">
+        ${loadCfg.prefix ? `<span class="input-affix input-prefix">${esc(loadCfg.prefix)}</span>` : ""}
         <input
           id="${esc(loadInputId)}"
           type="text"
-          inputmode="decimal"
-          class="mini-input"
+          inputmode="${esc(loadCfg.inputMode)}"
+          class="chip-input"
+          aria-label="${esc(loadAria)}"
           data-log-field="actual_load"
+          data-store-prefix="${esc(loadCfg.storePrefix)}"
           data-block-key="${esc(blk.block_key)}"
           data-row-idx="${esc(item.row_idx)}"
-          placeholder="${esc(item.target_load || meta.unit)}"
-          value="${esc(exLog.actual_load || "")}"
+          placeholder="${esc(loadCfg.placeholder)}"
+          value="${esc(loadInputVal)}"
         />
+        ${loadCfg.suffix ? `<span class="input-affix input-suffix">${esc(loadCfg.suffix)}</span>` : ""}
       </div>
-      <div class="mini-field">
-        <label for="${esc(effortInputId)}">${esc(meta.effort_label)}</label>
+      <div class="input-chip input-chip-effort">
+        <span class="input-affix input-prefix">${esc(meta.effort_label || "RPE")}</span>
         <input
           id="${esc(effortInputId)}"
           type="text"
           inputmode="decimal"
-          class="mini-input"
+          class="chip-input"
+          aria-label="${esc(effortAria)}"
           data-log-field="actual_effort"
           data-block-key="${esc(blk.block_key)}"
           data-row-idx="${esc(item.row_idx)}"
-          placeholder="${esc(item.target_effort || meta.effort_label)}"
+          placeholder="${esc(item.target_effort || "—")}"
           value="${esc(exLog.actual_effort || "")}"
         />
       </div>
       ${
-        fillVal
+        loadCfg.fillStore
           ? `<button type="button" class="fill-target-btn" data-action="fill-target" data-block-key="${esc(
               blk.block_key
-            )}" data-row-idx="${esc(item.row_idx)}" data-fill-val="${esc(fillVal)}">= ${esc(fillVal)}</button>`
-          : `<div></div>`
+            )}" data-row-idx="${esc(item.row_idx)}" data-fill-val="${esc(loadCfg.fillStore)}">= ${esc(loadCfg.fillDisplay)}</button>`
+          : ""
       }
     </div>`
-    }
-    ${
-      showNotesBtn
-        ? `<button
-            type="button"
-            class="notes-trigger-btn ${hasNotes ? "has-notes" : ""}"
-            data-action="open-ex-notes"
-            data-block-key="${esc(blk.block_key)}"
-            data-row-idx="${esc(item.row_idx)}"
-          >${hasNotes ? esc(exLog.notes) : "✎ Tap to write results / multi-line notes..."}</button>`
-        : ""
     }
   `;
 }
@@ -1770,14 +1872,15 @@ el.dayContent.addEventListener("click", async (ev) => {
     const item = blk && blk.items.find((it) => it.row_idx === rowIdx);
     if (!blk || !item) return;
     const prev = state.logsByKey[exerciseLogKey(weekObj.week, dayObj.day_key, blkKey, rowIdx)] || {};
+    const isMultiItem = (blk.items || []).length > 1;
     openNotesModal({
       kind: "exercise",
       week: weekObj.week,
       dayKey: dayObj.day_key,
       blockKey: blkKey,
       rowIdx,
-      title: item.display_title || item.exercise,
-      subtitle: `${blk.title} · ${dayObj.short_label}`,
+      title: isMultiItem ? blk.title : item.clean_name || item.display_title || item.exercise,
+      subtitle: isMultiItem ? `${dayObj.short_label} · Shared block notes` : `${blk.title} · ${dayObj.short_label}`,
       initialText: prev.notes || "",
       quickTags: [],
     });
@@ -2003,7 +2106,8 @@ el.dayContent.addEventListener("input", (ev) => {
   if (!blk || !item) return;
 
   const prev = state.logsByKey[exerciseLogKey(weekObj.week, dayObj.day_key, blkKey, rowIdx)] || {};
-  const nextLoad = field === "actual_load" ? input.value : prev.actual_load || "";
+  const storePrefix = input.dataset.storePrefix || "";
+  const nextLoad = field === "actual_load" ? formatStoredLoad(input.value, storePrefix) : prev.actual_load || "";
   const nextEffort = field === "actual_effort" ? input.value : prev.actual_effort || "";
 
   // Temporarily avoid DOM clobber while typing inside input (always reset flag via try/finally)

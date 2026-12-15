@@ -176,18 +176,143 @@ export function computeReadinessBadge(metricsMap, checkinSchema) {
 }
 
 /**
- * Extract a clean numeric default load for the one-tap "= Target" fill helper.
- * Examples: "58 (opt 60)" -> "58", "65–70" -> "65", "+15–20" -> "+15", "BW" -> "".
+ * Extract a clean default load for the one-tap "= Target" fill helper.
+ * Examples: "58 (opt 60)" -> "58", "65–70" -> "65", "+15–20" -> "+15",
+ *           "Bar+12.5" -> "Bar+12.5", "BW" -> "".
  */
 export function extractTargetFillValue(targetLoad) {
   const s = String(targetLoad || "").trim();
   if (!s) return "";
   if (/^(bw|erg|band|class|light|mod|heavy)/i.test(s)) return "";
+  const barPlus = s.match(/^bar\s*\+\s*(\d+(?:\.\d+)?)/i);
+  if (barPlus) return `Bar+${barPlus[1]}`;
   const pair = s.match(/^\d+\s*[x×]\s*(\d+(?:\.\d+)?)/i);
   if (pair) return pair[1];
   const match = s.match(/^([+]?\d+(?:\.\d+)?)/);
   if (match) return match[1];
   return "";
+}
+
+/**
+ * Determine optimal mobile keyboard mode, visual prefix/suffix, placeholder, and
+ * one-tap fill behavior for an exercise's `actual_load` input:
+ *  - "Bar+12.5" -> fixed visual prefix "Bar +", numeric decimal keypad, stores "Bar+12.5"
+ *  - "+20–22.5" -> fixed visual prefix "+", numeric decimal keypad, stores "+20"
+ *  - "72.5–75" / "20–22.5/hand" -> numeric decimal keypad, unit suffix ("kg" / "kg/hand")
+ *  - "Mod (+1 pin)" / "BW" / "Band" -> full text keyboard (`inputmode="text"`)
+ */
+export function parseLoadInputConfig(targetLoad, unit = "kg") {
+  const raw = String(targetLoad || "").trim();
+  const cleanUnit = String(unit || "kg").trim();
+
+  // "Bar+12.5" / "Bar + 10–12.5" -> put "Bar +" outside the box, keep fast decimal keypad
+  const mBar = raw.match(/^bar\s*\+\s*(.+)$/i);
+  if (mBar) {
+    const rest = mBar[1].trim();
+    const num = rest.match(/^(\d+(?:\.\d+)?)/);
+    return {
+      inputMode: "decimal",
+      prefix: "Bar +",
+      storePrefix: "Bar+",
+      suffix: cleanUnit,
+      placeholder: rest,
+      fillDisplay: num ? num[1] : "",
+      fillStore: num ? `Bar+${num[1]}` : "",
+    };
+  }
+
+  // "+20–22.5" -> put "+" outside the box, keep fast decimal keypad (iOS decimal pad has no '+')
+  const mPlus = raw.match(/^\+\s*(\d+(?:\.\d+)?.*)$/);
+  if (mPlus) {
+    const rest = mPlus[1].trim();
+    const num = rest.match(/^(\d+(?:\.\d+)?)/);
+    return {
+      inputMode: "decimal",
+      prefix: "+",
+      storePrefix: "+",
+      suffix: cleanUnit,
+      placeholder: rest,
+      fillDisplay: num ? num[1] : "",
+      fillStore: num ? `+${num[1]}` : "",
+    };
+  }
+
+  // Pair loads like "2x15" or "2×16–20" -> numeric keypad for per-hand load
+  const mPair = raw.match(/^\d+\s*[x×]\s*(\d+(?:\.\d+)?.*)$/i);
+  if (mPair) {
+    const rest = mPair[1].trim();
+    const num = rest.match(/^(\d+(?:\.\d+)?)/);
+    return {
+      inputMode: "decimal",
+      prefix: "",
+      storePrefix: "",
+      suffix: `${cleanUnit}/hand`,
+      placeholder: rest,
+      fillDisplay: num ? num[1] : "",
+      fillStore: num ? num[1] : "",
+    };
+  }
+
+  // Pure numeric / range loads like "72.5–75", "85–87.5", "20–22.5/hand", "60 (50 scale)"
+  const mNum = raw.match(/^(\d+(?:\.\d+)?)/);
+  if (mNum) {
+    const perMatch = raw.match(/\/(hand|side|arm)\b/i);
+    const suffix = perMatch ? `${cleanUnit}/${perMatch[1].toLowerCase()}` : cleanUnit;
+    const cleanPlaceholder = raw.replace(/\/(hand|side|arm)\b/i, "").trim();
+    return {
+      inputMode: "decimal",
+      prefix: "",
+      storePrefix: "",
+      suffix,
+      placeholder: cleanPlaceholder || cleanUnit,
+      fillDisplay: mNum[1],
+      fillStore: mNum[1],
+    };
+  }
+
+  // Non-numeric / text loads ("Mod (+1 pin)", "Light–Mod", "BW", "Band", "BW/Erg", etc.) -> full text keyboard!
+  return {
+    inputMode: "text",
+    prefix: "",
+    storePrefix: "",
+    suffix: "",
+    placeholder: raw || cleanUnit,
+    fillDisplay: "",
+    fillStore: "",
+  };
+}
+
+/**
+ * Strip a fixed visual storePrefix (e.g. "Bar+" or "+") when populating the input box.
+ */
+export function displayLoadInputValue(storedValue, storePrefix = "") {
+  const val = String(storedValue ?? "").trim();
+  if (!val || !storePrefix) return val;
+  if (storePrefix === "Bar+") {
+    return val.replace(/^bar\s*\+\s*/i, "");
+  }
+  if (storePrefix === "+") {
+    return val.replace(/^\+\s*/, "");
+  }
+  return val;
+}
+
+/**
+ * Re-attach a fixed storePrefix (e.g. "Bar+" or "+") when persisting typed input,
+ * while keeping empty input strictly empty ("").
+ */
+export function formatStoredLoad(typedValue, storePrefix = "") {
+  const val = String(typedValue ?? "").trim();
+  if (!val) return "";
+  if (!storePrefix) return val;
+  if (storePrefix === "Bar+") {
+    if (/^bar\s*\+/i.test(val)) return val.replace(/^bar\s*\+\s*/i, "Bar+");
+    return `Bar+${val}`;
+  }
+  if (storePrefix === "+") {
+    return val.startsWith("+") ? val : `+${val}`;
+  }
+  return val;
 }
 
 /**

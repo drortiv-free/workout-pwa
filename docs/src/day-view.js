@@ -181,6 +181,24 @@ const SKIP_INLINE_LOADS = new Set([
   "bw/8–12",
 ]);
 
+const META_DETAIL_PATTERNS = [
+  /^(?:meso\s+\d+\s+)?fbb\s+track\b/i,
+  /^express\s*:/i,
+  /^progressed\s+from\b/i,
+  /^calibrated\s+to\b/i,
+  /^swapped\s+from\b/i,
+  /^rotated\s+from\b/i,
+  /^addresses\s+w\d+/i,
+  /^superset\s+w\//i,
+  /^giant-?set\b/i,
+  /^priority\s+w\d+/i,
+  /^stagger\s+step\b/i,
+  /^replaces\b/i,
+  /^direct\s+priority\b/i,
+  /^distinct\s+vertical\b/i,
+  /^status\s*:/i,
+];
+
 function cleanExplanationText(raw) {
   return String(raw || "")
     .replace(/;\s*status:\s*done\s*\|.*$/i, "")
@@ -189,10 +207,62 @@ function cleanExplanationText(raw) {
 }
 
 /**
+ * Split a full coaching explanation into:
+ *  - `shortCue`: compact 1-line gym-floor cue (tempo, rest, key form/fallback)
+ *  - `extraDetails`: meta/history/express notes tucked cleanly into the block-level Details drawer
+ */
+export function splitCueSummaryAndDetails(explanation) {
+  const full = cleanExplanationText(explanation);
+  if (!full) return { shortCue: "", extraDetails: "" };
+
+  const tokens = full
+    .split(/\s*(?:·|;)\s*/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+
+  if (tokens.length <= 1) {
+    return { shortCue: full, extraDetails: "" };
+  }
+
+  const keep = [];
+  const restTokens = [];
+  const extra = [];
+  for (const tok of tokens) {
+    if (META_DETAIL_PATTERNS.some((re) => re.test(tok))) {
+      extra.push(tok);
+    } else if (/^rest\b/i.test(tok) || /^e\d/i.test(tok)) {
+      restTokens.push(tok);
+    } else {
+      keep.push(tok);
+    }
+  }
+
+  // Keep the visible line concise (1 line on mobile), ALWAYS preserving Rest/tempo essentials
+  const visible = [];
+  let charBudget = 0;
+  const prioritized = [...keep.slice(0, 2), ...restTokens, ...keep.slice(2)];
+  for (const tok of prioritized) {
+    const nextLen = charBudget + (visible.length ? 3 : 0) + tok.length;
+    const isRest = /^rest\b/i.test(tok) || /^e\d/i.test(tok);
+    if (visible.length === 0 || (visible.length < 3 && nextLen <= 92) || (isRest && nextLen <= 105)) {
+      visible.push(tok);
+      charBudget = nextLen;
+    } else {
+      extra.push(tok);
+    }
+  }
+
+  return {
+    shortCue: visible.join(" · "),
+    extraDetails: extra.join(" · "),
+  };
+}
+
+/**
  * Format an exercise item into scannable visual hierarchy:
  *  - optional `condition` (small eyebrow above exercise name)
  *  - bold `name` + inline `rxInline` (`sets×reps @ weight`) + compact `rpeLabel`
- *  - `explanation` on a new line in smaller muted font
+ *  - `shortCue` (1-line small muted gym cue) + `extraDetails` (for block-level Details drawer)
  * Supports both explicit PlanBundle fields (`condition`, `clean_name`, `rx_line`, `explanation`)
  * and legacy PlanBundle items (`display_lines`, `sets`, `reps`, `target_load`, `cues`, `rest`).
  */
@@ -229,6 +299,7 @@ export function formatExerciseDisplay(item, meta = {}) {
     }
   }
   const explanation = cleanExplanationText(rawExpl);
+  const { shortCue, extraDetails } = splitCueSummaryAndDetails(explanation);
 
   // Clean exercise name (strips trailing '· Rest ...' / '· E2MOM' clutter)
   let name = String((item && item.clean_name) || "").trim();
@@ -281,6 +352,8 @@ export function formatExerciseDisplay(item, meta = {}) {
     rxInline,
     rpeLabel,
     explanation,
+    shortCue,
+    extraDetails,
     lines,
   };
 }
