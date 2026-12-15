@@ -1,8 +1,10 @@
 import { createStore } from "./store.js";
 import { getDefaultProviderId, getProvider, listProviders } from "./providers/provider-registry.js";
 import {
+  classifyDisplayBullet,
   computeBenchmarkPercentages,
   computeDayKpi,
+  formatExerciseDisplay,
   groupBlockItems,
   isDayCoreComplete,
   resolveDefaultDayKey,
@@ -593,6 +595,27 @@ function renderBlockCard(weekObj, dayObj, blk, meta, logsByKey, { altMode, block
   `;
 }
 
+function renderBulletFlowLines(lines) {
+  return (lines || [])
+    .map((ln) => {
+      const b = classifyDisplayBullet(ln);
+      if (b.kind === "branch") {
+        return `<div class="ex-bullet-branch">
+          <div class="ex-condition">${esc(b.condition)}</div>
+          <div class="ex-bullet-head">${esc(b.title)}</div>
+        </div>`;
+      }
+      if (b.kind === "head") {
+        return `<div class="ex-bullet-head">${esc(b.text)}</div>`;
+      }
+      if (b.kind === "sub") {
+        return `<div class="ex-bullet-sub">◦ ${esc(b.text)}</div>`;
+      }
+      return `<div class="ex-line-bullet">• ${esc(b.text)}</div>`;
+    })
+    .join("");
+}
+
 function renderItemGroup(weekObj, dayObj, blk, grp, meta, logsByKey) {
   if (grp.type === "wave") {
     const first = grp.items[0];
@@ -608,61 +631,79 @@ function renderItemGroup(weekObj, dayObj, blk, grp, meta, logsByKey) {
   }
 
   const item = grp.items[0];
-  const lines = item.display_lines && item.display_lines.length ? item.display_lines : [item.display_title || item.exercise];
-  const linesHtml = lines
-    .map((ln, idx) =>
-      idx === 0 && !ln.startsWith("•")
-        ? `<div class="ex-line-main">${esc(ln)}</div>`
-        : `<div class="ex-line-bullet">${esc(ln)}</div>`
-    )
-    .join("");
+  const fmt = formatExerciseDisplay(item, meta);
+  if (fmt.isBulletFlow) {
+    const headerHtml = fmt.condition ? `<div class="ex-condition">${esc(fmt.condition)}</div>` : "";
+    const bulletsHtml = renderBulletFlowLines(fmt.lines);
+    const rxStrip =
+      fmt.rxInline || fmt.rpeLabel
+        ? `<div class="ex-rx-row">
+            ${fmt.rxInline ? `<span class="ex-rx-inline">${esc(fmt.rxInline)}</span>` : ""}
+            ${fmt.rpeLabel ? `<span class="ex-rpe-badge">${esc(fmt.rpeLabel)}</span>` : ""}
+          </div>`
+        : "";
+    const noteHtml = fmt.explanation ? `<div class="ex-note-line">${esc(fmt.explanation)}</div>` : "";
+    return `<div class="ex-item">
+      ${headerHtml}
+      <div class="ex-lines">${bulletsHtml}</div>
+      ${rxStrip}
+      ${noteHtml}
+      ${renderExerciseControls(weekObj, dayObj, blk, item, meta, logsByKey, { compactWave: false, inlineRxRendered: true })}
+    </div>`;
+  }
+
   return `<div class="ex-item">
-    <div class="ex-lines">${linesHtml}</div>
-    ${renderExerciseControls(weekObj, dayObj, blk, item, meta, logsByKey, { compactWave: false })}
+    ${fmt.condition ? `<div class="ex-condition">${esc(fmt.condition)}</div>` : ""}
+    <div class="ex-headline">
+      <span class="ex-name">${esc(fmt.name)}</span>
+      ${fmt.rxInline ? `<span class="ex-rx-inline">${esc(fmt.rxInline)}</span>` : ""}
+      ${fmt.rpeLabel ? `<span class="ex-rpe-badge">${esc(fmt.rpeLabel)}</span>` : ""}
+    </div>
+    ${fmt.explanation ? `<div class="ex-note-line">${esc(fmt.explanation)}</div>` : ""}
+    ${renderExerciseControls(weekObj, dayObj, blk, item, meta, logsByKey, { compactWave: false, inlineRxRendered: true })}
   </div>`;
 }
 
-function renderExerciseControls(weekObj, dayObj, blk, item, meta, logsByKey, { compactWave }) {
+function renderExerciseControls(
+  weekObj,
+  dayObj,
+  blk,
+  item,
+  meta,
+  logsByKey,
+  { compactWave, inlineRxRendered = false }
+) {
   const exKey = exerciseLogKey(weekObj.week, dayObj.day_key, blk.block_key, item.row_idx);
   const exLog = logsByKey[exKey] || {};
   const fillVal = extractTargetFillValue(item.target_load);
   const hasNotes = Boolean(exLog.notes && exLog.notes.trim());
-  const rxPills = [];
-  if (item.sets !== "" && item.sets !== undefined && item.reps) {
-    rxPills.push(`<span class="rx-pill">${esc(item.sets)}×${esc(item.reps)}</span>`);
-  } else if (item.reps) {
-    rxPills.push(`<span class="rx-pill">${esc(item.reps)}</span>`);
-  }
-  if (item.target_load) {
-    rxPills.push(`<span class="rx-pill rx-pill-target">${esc(item.target_load)}${/^\d/.test(String(item.target_load)) ? " " + esc(meta.unit) : ""}</span>`);
-  }
-  if (item.target_effort) {
-    rxPills.push(`<span class="rx-pill">${esc(meta.effort_label)} ${esc(item.target_effort)}</span>`);
+  const fmt = formatExerciseDisplay(item, meta);
+
+  let rxRowHtml = "";
+  if (!inlineRxRendered) {
+    const rxPills = [];
+    if (fmt.rxInline) {
+      rxPills.push(`<span class="ex-rx-inline">${esc(fmt.rxInline)}</span>`);
+    }
+    if (fmt.rpeLabel) {
+      rxPills.push(`<span class="ex-rpe-badge">${esc(fmt.rpeLabel)}</span>`);
+    }
+    rxRowHtml = rxPills.length ? `<div class="ex-rx-row">${rxPills.join("")}</div>` : "";
+    if (fmt.explanation) {
+      rxRowHtml += `<div class="ex-note-line">${esc(fmt.explanation)}</div>`;
+    }
   }
 
   // On wave items, show the shared Notes trigger only on the first row (mirrors visual Col J wave merge)
   const showNotesBtn = !compactWave || item.wave_is_first;
   const hideNumericInputs = blk.format === "notes_block";
-  const cueId = `${weekObj.week}|${dayObj.day_key}|${blk.block_key}|${item.row_idx}`;
-  const cueOpen = ui.expandedCues.has(cueId);
-  const cueHtml = item.cues
-    ? `<button
-        type="button"
-        class="cue-toggle-btn"
-        data-action="toggle-cue"
-        data-cue-id="${esc(cueId)}"
-        aria-expanded="${cueOpen}"
-      >${cueOpen ? "Hide details ▴" : "Details ▾"}</button>
-      ${cueOpen ? `<div class="ex-cue">${esc(item.cues)}</div>` : ""}`
-    : "";
 
   const domRowKey = `${weekObj.week}-${dayObj.day_key}-${blk.block_key}-${item.row_idx}`.replace(/[^a-zA-Z0-9_-]/g, "_");
   const loadInputId = `log-load-${domRowKey}`;
   const effortInputId = `log-effort-${domRowKey}`;
 
   return `
-    <div class="ex-rx-row">${rxPills.join("")}</div>
-    ${cueHtml}
+    ${rxRowHtml}
     ${
       hideNumericInputs
         ? ""

@@ -161,3 +161,152 @@ export function groupBlockItems(items) {
   }
   return groups;
 }
+
+const SKIP_INLINE_LOADS = new Set([
+  "",
+  "bw / bar",
+  "bw/bar",
+  "bw / erg",
+  "bw/erg",
+  "bw/erg/kb",
+  "bw / erg/kb",
+  "class",
+  "bw/band",
+  "bw / band",
+  "band / bw",
+  "band/bw",
+  "bw/2-4",
+  "bw/8-12",
+  "bw/2–4",
+  "bw/8–12",
+]);
+
+function cleanExplanationText(raw) {
+  return String(raw || "")
+    .replace(/;\s*status:\s*done\s*\|.*$/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Format an exercise item into scannable visual hierarchy:
+ *  - optional `condition` (small eyebrow above exercise name)
+ *  - bold `name` + inline `rxInline` (`sets×reps @ weight`) + compact `rpeLabel`
+ *  - `explanation` on a new line in smaller muted font
+ * Supports both explicit PlanBundle fields (`condition`, `clean_name`, `rx_line`, `explanation`)
+ * and legacy PlanBundle items (`display_lines`, `sets`, `reps`, `target_load`, `cues`, `rest`).
+ */
+export function formatExerciseDisplay(item, meta = {}) {
+  const unit = String((meta && meta.unit) || "kg").trim();
+  const effortLabel = String((meta && meta.effort_label) || "RPE").trim();
+  const lines = Array.isArray(item && item.display_lines) && item.display_lines.length
+    ? item.display_lines.map((l) => String(l || "").trim()).filter(Boolean)
+    : [String((item && (item.display_title || item.exercise)) || "").trim()].filter(Boolean);
+
+  const isBulletFlow = lines.length > 1 || (lines.length === 1 && lines[0].startsWith("•"));
+
+  // Extract condition & body from explicit fields or legacy "Cond: ... | ..." cue prefix
+  let condition = String((item && item.condition) || "").trim();
+  let rawExpl = String((item && item.explanation) || "").trim();
+  if (!rawExpl) {
+    const rawCues = String((item && item.cues) || "").trim();
+    const mCond = rawCues.match(/^\s*Cond:\s*(.+?)\s*\|\s*(.*)$/i);
+    if (mCond) {
+      if (!condition) condition = mCond[1].trim();
+      rawExpl = mCond[2].trim();
+    } else {
+      rawExpl = rawCues;
+    }
+    const rest = String((item && item.rest) || "").trim();
+    if (
+      rest &&
+      !/^(0s?|none|-|class|emom)$/i.test(rest) &&
+      !rawExpl.toLowerCase().includes(rest.toLowerCase()) &&
+      !rawExpl.toLowerCase().includes("rest")
+    ) {
+      const restTxt = /^\d/.test(rest) ? `Rest ${rest}` : rest;
+      rawExpl = rawExpl ? `${rawExpl} · ${restTxt}` : restTxt;
+    }
+  }
+  const explanation = cleanExplanationText(rawExpl);
+
+  // Clean exercise name (strips trailing '· Rest ...' / '· E2MOM' clutter)
+  let name = String((item && item.clean_name) || "").trim();
+  if (!name) {
+    const first = lines[0] || String((item && item.exercise) || "").trim();
+    name = first.replace(/\s*·\s*(?:Rest\b.*|E\d.*|EMOM|Class pace|inside .*)$/i, "").trim();
+  }
+
+  // Crisp inline 'sets×reps @ weight'
+  let rxInline = String((item && item.rx_line) || "").trim();
+  if (!rxInline) {
+    const setsStr = item && item.sets !== "" && item.sets !== null && item.sets !== undefined
+      ? String(item.sets).trim()
+      : "";
+    const repsStr = String((item && item.reps) || "").trim();
+    let sr = "";
+    if (setsStr && repsStr) {
+      sr = setsStr === "1" && (repsStr.includes(":") || /cap/i.test(repsStr))
+        ? repsStr
+        : `${setsStr}×${repsStr}`;
+    } else if (repsStr) {
+      sr = repsStr;
+    }
+    const loadRaw = String((item && item.target_load) || "").trim();
+    let loadDisp = loadRaw;
+    if (loadRaw && /^[+-]?\d/.test(loadRaw)) {
+      if (/\/(hand|side|arm)\b/i.test(loadRaw) && !/(kg|lb)/i.test(loadRaw)) {
+        loadDisp = loadRaw.replace(/\/(hand|side|arm)\b/i, ` ${unit}/$1`);
+      } else if (!/(kg|lb|%|cal|\bm\b|\bs\b|min|\/)/i.test(loadRaw)) {
+        loadDisp = `${loadRaw} ${unit}`;
+      }
+    }
+    const skipLoad = SKIP_INLINE_LOADS.has(loadDisp.toLowerCase());
+    if (sr && loadDisp && !skipLoad) {
+      rxInline = `${sr} @ ${loadDisp}`;
+    } else if (sr) {
+      rxInline = sr;
+    } else {
+      rxInline = loadDisp;
+    }
+  }
+
+  const eff = String((item && item.target_effort) || "").trim();
+  const rpeLabel = eff ? `${effortLabel} ${eff}` : "";
+
+  return {
+    isBulletFlow,
+    condition,
+    name,
+    rxInline,
+    rpeLabel,
+    explanation,
+    lines,
+  };
+}
+
+/**
+ * Classify a bullet line inside a multi-line flow/metcon/branch card so section
+ * headers (e.g. "Branch A (...) — Title:" or "For Time (7:00 cap):") stand out cleanly.
+ */
+export function classifyDisplayBullet(line) {
+  const s = String(line || "");
+  const trimmed = s.trim();
+  if (trimmed.startsWith("◦") || /^\s{2,}/.test(s)) {
+    return { kind: "sub", text: trimmed.replace(/^◦\s*/, "") };
+  }
+  const body = trimmed.replace(/^•\s*/, "");
+  // Branch / Option header with parenthetical condition + em-dash title
+  const mBranch = body.match(/^(Branch\s+[A-Z0-9+]+|Option\s+\d+)\s*\(([^)]+)\)\s*[—–-]\s*(.+?):?$/i);
+  if (mBranch) {
+    return {
+      kind: "branch",
+      condition: `${mBranch[1]} · ${mBranch[2]}`,
+      title: mBranch[3].trim(),
+    };
+  }
+  if (body.endsWith(":")) {
+    return { kind: "head", text: body.slice(0, -1).trim() };
+  }
+  return { kind: "item", text: body };
+}

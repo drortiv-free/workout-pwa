@@ -2,8 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  classifyDisplayBullet,
   computeBenchmarkPercentages,
   computeDayKpi,
+  formatExerciseDisplay,
   groupBlockItems,
   resolveDefaultDayKey,
   shouldShowAltToggle,
@@ -178,4 +180,52 @@ test("starter-plan copies are byte-identical, declare hr_zones, and express tips
       }
     }
   }
+});
+
+test("formatExerciseDisplay separates condition, bold exercise name, sets×reps@weight, and new-line explanation", () => {
+  const structured = formatExerciseDisplay(
+    {
+      exercise: "B1. Barbell Front Squat",
+      display_lines: ["B1. Barbell Front Squat · Rest 90s"],
+      condition: "AM Bonus (awake >=45m)",
+      clean_name: "B1. Barbell Front Squat",
+      rx_line: "4×3 @ 85–87.5 kg",
+      target_effort: "7.5",
+      explanation: "2010 tempo · Superset w/ B2",
+    },
+    { unit: "kg", effort_label: "RPE" }
+  );
+  assert.equal(structured.isBulletFlow, false);
+  assert.equal(structured.condition, "AM Bonus (awake >=45m)");
+  assert.equal(structured.name, "B1. Barbell Front Squat");
+  assert.equal(structured.rxInline, "4×3 @ 85–87.5 kg");
+  assert.equal(structured.rpeLabel, "RPE 7.5");
+  assert.equal(structured.explanation, "2010 tempo · Superset w/ B2");
+
+  // Legacy PlanBundle item without structured fields falls back cleanly and parses Cond: prefix
+  const legacy = formatExerciseDisplay(
+    {
+      exercise: "A1. Incline Barbell Bench Press",
+      display_lines: ["A1. Incline Barbell Bench Press · Rest 90s"],
+      sets: 4,
+      reps: "5",
+      target_load: "72.5–75",
+      target_effort: "7.5",
+      rest: "90s",
+      cues: "Cond: Shoulder <=1/10 | 2110 tempo; controlled descent",
+    },
+    { unit: "kg", effort_label: "RPE" }
+  );
+  assert.equal(legacy.condition, "Shoulder <=1/10");
+  assert.equal(legacy.name, "A1. Incline Barbell Bench Press");
+  assert.equal(legacy.rxInline, "4×5 @ 72.5–75 kg");
+  assert.equal(legacy.explanation, "2110 tempo; controlled descent · Rest 90s");
+
+  // Bullet classification highlights branch conditions and sub-items cleanly
+  assert.deepEqual(
+    classifyDisplayBullet("• Branch A (Squat-Heavy) — Sprint Ladder (6:00 cap):"),
+    { kind: "branch", condition: "Branch A · Squat-Heavy", title: "Sprint Ladder (6:00 cap)" }
+  );
+  assert.deepEqual(classifyDisplayBullet("  ◦ 20-15-10 cal Bike"), { kind: "sub", text: "20-15-10 cal Bike" });
+  assert.deepEqual(classifyDisplayBullet("• 3 Rounds For Time:"), { kind: "head", text: "3 Rounds For Time" });
 });
