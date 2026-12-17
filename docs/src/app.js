@@ -405,6 +405,17 @@ function render(state) {
   const activeDayKey = resolveDefaultDayKey(weekObj, logsByKey, state.dayOverride);
   const dayObj = weekObj.days.find((d) => d.day_key === activeDayKey) || weekObj.days[0];
 
+  // Never mutate header/day DOM while actively typing in an input or the notes modal (prevents iOS focus scroll jumps on background sync)
+  const typingInDayInput =
+    document.activeElement &&
+    el.dayContent.contains(document.activeElement) &&
+    document.activeElement.matches("[data-log-field]");
+  if (typingInDayInput || isModalOpen(el.notesModal)) {
+    renderSyncPill(state);
+    renderSettingsMeta(state);
+    return;
+  }
+
   // Header & Title
   el.appTitle.textContent = meta.app_title;
   document.title = meta.app_title;
@@ -453,14 +464,7 @@ function render(state) {
   el.toggleAlt.textContent = (meta.alt_mode && meta.alt_mode.short_label) || "Alt Swap";
   el.toggleAlt.setAttribute("aria-pressed", String(altMode));
 
-  // Render Active Day Content (never clobber an actively focused numeric input mid-keystroke)
-  const typingInDayInput =
-    document.activeElement &&
-    el.dayContent.contains(document.activeElement) &&
-    document.activeElement.matches("[data-log-field]");
-  if (!typingInDayInput) {
-    renderDayContent(state, weekObj, dayObj, meta, logsByKey, { expressMode, altMode });
-  }
+  renderDayContent(state, weekObj, dayObj, meta, logsByKey, { expressMode, altMode });
   renderSettingsMeta(state);
 }
 
@@ -816,7 +820,7 @@ function renderExerciseControls(
     ${
       hideNumericInputs
         ? ""
-        : `<div class="log-inputs-row ${loadCfg.fillStore ? "" : "no-fill"}">
+        : `<div class="log-inputs-row">
       <div class="input-chip">
         ${loadCfg.prefix ? `<span class="input-affix input-prefix">${esc(loadCfg.prefix)}</span>` : ""}
         <input
@@ -1019,9 +1023,8 @@ function closeNotesModal() {
   ui.notesExpanded = false;
   el.notesTextarea.blur();
   el.notesModal.classList.add("hidden");
-  el.notesModal.style.height = "";
-  el.notesModal.style.top = "";
   el.notesSheet.style.height = "";
+  el.notesSheet.style.maxHeight = "";
   el.notesSheet.classList.remove("is-expanded");
   restoreModalTrigger();
 }
@@ -1092,22 +1095,10 @@ function persistNotesDraft(immediate = false) {
 }
 
 function syncNotesViewportHeight() {
-  if (el.notesModal.classList.contains("hidden")) return;
-  if (window.visualViewport) {
-    const vv = window.visualViewport;
-    const keyboardOpen = vv.height < window.innerHeight * 0.8;
-    // Anchor modal backdrop directly to the visible viewport above the iOS keyboard
-    el.notesModal.style.top = `${Math.max(0, Math.round(vv.offsetTop))}px`;
-    el.notesModal.style.height = `${Math.round(vv.height)}px`;
-    if (ui.notesExpanded) {
-      el.notesSheet.style.height = `${Math.floor(vv.height * 0.94)}px`;
-    } else if (keyboardOpen) {
-      // Half-screen feel: fill visible area cleanly above the keyboard (~45-50% of physical screen)
-      el.notesSheet.style.height = `${Math.min(Math.floor(vv.height * 0.92), Math.floor(window.innerHeight * 0.52))}px`;
-    } else {
-      el.notesSheet.style.height = `${Math.floor(vv.height * 0.52)}px`;
-    }
-  }
+  if (el.notesModal.classList.contains("hidden") || !window.visualViewport) return;
+  const vh = Math.floor(window.visualViewport.height);
+  el.notesSheet.style.maxHeight = `${Math.max(180, vh - 8)}px`;
+  el.notesSheet.style.height = ui.notesExpanded ? `${Math.floor(vh * 0.94)}px` : "";
 }
 
 /* ---------------- Benchmarks Modal ---------------- */
@@ -2176,7 +2167,6 @@ el.notesModal.addEventListener("click", (ev) => {
 
 if (window.visualViewport) {
   window.visualViewport.addEventListener("resize", syncNotesViewportHeight);
-  window.visualViewport.addEventListener("scroll", syncNotesViewportHeight);
 }
 
 // Settings modal events
