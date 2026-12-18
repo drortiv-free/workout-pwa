@@ -9,6 +9,9 @@
  *   dropouts; up to <= 180s when an interval block specifies a 2:30–3:00 inter-block rest with
  *   sustained >= 2 min flanking work bouts) while requiring >= 4 min sustained duration (3 min for
  *   Z4–Z5 sprints).
+ * - Trims exponential post-peak cooldown decay (and low-intensity post-cooldown finishers) and
+ *   isolates peak-adaptive Z4–Z5 cores when a broad span swallows a lower-intensity warm-up/setup
+ *   preface without splitting legitimate multi-round interval workouts.
  *
  * Signal 2 (PlanBundle + AppLogs Context Fusion — optional accuracy multiplier):
  * - Detects prescribed conditioning blocks (emom / amrap / for_time / interval or keywords)
@@ -140,6 +143,59 @@ export function parsePrescribedIntervalRestSec(text) {
   return maxRestSec;
 }
 
+function parseExplicitClockMin(text) {
+  const raw = String(text || "");
+  if (!raw) return null;
+  const s = raw
+    .replace(
+      /\b(?:\d{1,2}:\d{2}\s*[-–]\s*)*\d{1,2}(?::\d{2}|\s*(?:m|min|mins))\s*(?:on|work)\s*(?:[/\-]|and)\s*\d{1,2}(?::\d{2}|\s*(?:m|min|mins))(?:\s*[-–]\s*\d{1,2}(?::\d{2}|\s*(?:m|min|mins)))?\s*(?:off|rest)\b/gi,
+      " "
+    )
+    .replace(
+      /\brest\s*:?\s*\d{1,2}(?::\d{2}(?:\s*[-–]\s*\d{1,2}:\d{2})?|\s*(?:[-–]\s*\d{1,2}\s*)?(?:m|min|mins|minute|minutes))?\b/gi,
+      " "
+    )
+    .replace(
+      /\b\d{1,2}(?::\d{2}(?:\s*[-–]\s*\d{1,2}:\d{2})?|\s*(?:[-–]\s*\d{1,2}\s*)?(?:m|min|mins|minute|minutes))\s*rest\b/gi,
+      " "
+    )
+    .replace(/\b\d{1,2}\s*[x×]\s*\d{1,2}(?::\d{2}|\s*(?:m|min|mins))\b/gi, " ");
+
+  const totalClockMatch = s.match(
+    /(?:=\s*~?\s*(\d{1,2}):([0-5]\d)\b|\b(\d{1,2}):([0-5]\d)(?!\s*(?:am|pm|\/)\b)\s*(?:clock|cap)\b|=\s*~?\s*(\d{1,2})\s*(?:m\s+(?:total|clock|cap)|min|mins)\b)/i
+  );
+  if (totalClockMatch) {
+    const mins = parseInt(totalClockMatch[1] ?? totalClockMatch[3] ?? totalClockMatch[5], 10);
+    const secs = parseInt(totalClockMatch[2] ?? totalClockMatch[4] ?? "0", 10);
+    const rounded = Math.round(mins + secs / 60);
+    if (rounded >= 3 && rounded <= 50) return rounded;
+  }
+
+  const clockMatch = s.match(
+    /\b(\d{1,2}):([0-5]\d)(?!\s*(?:am|pm|\/)\b)\s*(?:emom|e2mom|e3mom|e4mom|amrap|for\s+time|intervals?|ladder|cap|clock|min)\b|\b(\d{1,2}):00(?!\s*(?:am|pm|\/)\b)/i
+  );
+  if (clockMatch) {
+    const mins = parseInt(clockMatch[1] ?? clockMatch[3], 10);
+    const secs = parseInt(clockMatch[2] ?? "0", 10);
+    const rounded = Math.round(mins + secs / 60);
+    if (rounded >= 3 && rounded <= 50) return rounded;
+  }
+
+  const compactPrefix = s.match(
+    /\b(\d{1,2})\s*m\s+(?:emom|e2mom|e3mom|e4mom|e\d+:\d+(?:mom)?|amrap|for\s+time|metcon|cap|clock|conditioning|intervals?|ladder|buy-?in)\b/i
+  );
+  if (compactPrefix) {
+    const mins = parseInt(compactPrefix[1], 10);
+    if (mins >= 3 && mins <= 50) return mins;
+  }
+  const compactSuffix = s.match(/\b(?:emom|e2mom|e3mom|e4mom|amrap|tabata|ladder)\s+(\d{1,2})\b/i);
+  if (compactSuffix) {
+    const mins = parseInt(compactSuffix[1], 10);
+    if (mins >= 3 && mins <= 50) return mins;
+  }
+  return null;
+}
+
 /**
  * Extract prescribed conditioning blocks, optional duration (minutes), and inter-block rest (sec)
  * from a day's PlanBundle.
@@ -161,7 +217,13 @@ export function extractConditioningBlocks(dayPlan) {
     if (!CONDITIONING_FORMATS.has(fmt) && !CONDITIONING_TITLE_RE.test(combined) && !INTERVAL_HINT_RE.test(combined)) {
       continue;
     }
-    const prescribedMin = parsePrescribedDurationMin(title) || parsePrescribedDurationMin(itemText) || null;
+    // Prefer explicit Metcon clock/cap in item text (e.g. "For Time (7:00 cap)") over block budget "(10m total)" in title
+    const prescribedMin =
+      parseExplicitClockMin(itemText) ||
+      parseExplicitClockMin(title) ||
+      parsePrescribedDurationMin(title) ||
+      parsePrescribedDurationMin(itemText) ||
+      null;
     let intervalRestSec = parsePrescribedIntervalRestSec(combined);
     if (intervalRestSec === null && fmt === "interval" && Array.isArray(blk.items)) {
       for (const it of blk.items) {
@@ -187,6 +249,7 @@ export function extractConditioningBlocks(dayPlan) {
       title: String(blk.title || ""),
       format: fmt || "metcon",
       is_interval: fmt === "interval" || INTERVAL_HINT_RE.test(combined) || intervalRestSec !== null,
+      is_cap: /\bcap\b/i.test(combined),
       interval_rest_sec: intervalRestSec,
       prescribed_min: prescribedMin,
     });
@@ -341,6 +404,207 @@ function extractLogAnchors(hrSession, dayLogs, condBlocks) {
 }
 
 /**
+ * Collect optional logged finish durations (minutes) from AppLogs notes on conditioning blocks
+ * (e.g. "4:54", "12:58 RX"), ignoring work/rest ratios and rest notes.
+ */
+function extractLoggedDurations(dayLogs, condBlocks) {
+  const byKey = new Map();
+  if (!Array.isArray(dayLogs) || !Array.isArray(condBlocks) || !condBlocks.length) return byKey;
+  const condKeys = new Set(condBlocks.map((b) => b.block_key).filter(Boolean));
+  for (const rec of dayLogs) {
+    if (!rec || !rec.block_key || !condKeys.has(String(rec.block_key))) continue;
+    const rawNotes = String(rec.notes || "").trim();
+    if (!rawNotes) continue;
+    const cleaned = rawNotes
+      .replace(/\b\d{1,2}:\d{2}\s*(?:on|work)?\s*[/\-]\s*\d{1,2}:\d{2}\b/gi, " ")
+      .replace(/\brest\s*:?\s*\d{1,2}:\d{2}\b/gi, " ")
+      .replace(/\b\d{1,2}:\d{2}\s*rest\b/gi, " ");
+    const m = cleaned.match(/(?:^|[\s(,:])(\d{1,2}):([0-5]\d)(?=$|[\s),.;!])/);
+    if (!m) continue;
+    const mins = parseInt(m[1], 10) + parseInt(m[2], 10) / 60;
+    if (mins >= 2 && mins <= 50) {
+      byKey.set(String(rec.block_key), mins);
+    }
+  }
+  return byKey;
+}
+
+/**
+ * Trim exponential post-peak cooldown decay (and low-intensity post-cooldown finishers such as
+ * band pull-aparts) from the trailing edge of a detected conditioning span.
+ */
+function trimCooldownTail(smoothed, startIdx, endIdx, baselineHr, condFloor, step) {
+  const len = endIdx - startIdx;
+  const minKeepBins = Math.ceil(180 / step);
+  if (len <= minKeepBins) return endIdx;
+
+  // Find trailing peak across the second half of the span
+  const tailStart = startIdx + Math.floor(len * 0.4);
+  let trailPeak = 0;
+  for (let k = tailStart; k < endIdx; k++) {
+    const v = smoothed[k];
+    if (v !== null && v > trailPeak) trailPeak = v;
+  }
+  if (trailPeak - baselineHr < 20) return endIdx;
+
+  // Locate the last bin still near active work intensity (~10% below trailing peak-above-baseline, min 6 bpm)
+  const peakBand = Math.max(6, Math.round(0.1 * (trailPeak - baselineHr)));
+  const activeWorkThreshold = Math.max(condFloor + 8, trailPeak - peakBand);
+  let lastWorkIdx = -1;
+  for (let k = endIdx - 1; k >= startIdx; k--) {
+    const v = smoothed[k];
+    if (v !== null && v >= activeWorkThreshold) {
+      lastWorkIdx = k;
+      break;
+    }
+  }
+  if (lastWorkIdx < startIdx + minKeepBins - 1) return endIdx;
+
+  // Walk forward from lastWorkIdx: once HR drops below recoveryCutoff and never rebounds, trim there
+  const dropMargin = Math.max(10, Math.round(0.18 * (trailPeak - baselineHr)));
+  const recoveryCutoff = trailPeak - dropMargin;
+  let cutIdx = endIdx;
+  for (let k = lastWorkIdx + 1; k < endIdx; k++) {
+    const v = smoothed[k];
+    if (v !== null && v <= recoveryCutoff) {
+      let rebounds = false;
+      for (let m = k + 1; m < endIdx; m++) {
+        if (smoothed[m] !== null && smoothed[m] >= recoveryCutoff + 6) {
+          rebounds = true;
+          break;
+        }
+      }
+      if (!rebounds) {
+        cutIdx = k;
+        break;
+      }
+    }
+  }
+
+  if (cutIdx - startIdx >= minKeepBins && endIdx - cutIdx >= Math.max(2, Math.round(30 / step))) {
+    return cutIdx;
+  }
+  return endIdx;
+}
+
+/**
+ * Inside a broad high-intensity span, extract sharper elevated-core candidates (e.g. isolating a
+ * 5m Z5 sprint from a preceding Z3 gymnastics/setup shelf and trailing cooldown) while ensuring
+ * the refined core preserves the majority (>=65%) of the span's high-intensity work so multi-round
+ * interval sessions (like 2x7m AMRAP) are never split in half.
+ */
+function extractRefinedCoreSpans(
+  smoothed,
+  span,
+  baselineHr,
+  condFloor,
+  z,
+  step,
+  shortGapBins,
+  longIntervalGapBins,
+  minWorkBoutBins
+) {
+  const winVals = smoothed.slice(span.startIdx, span.endIdx).filter((v) => v !== null);
+  if (winVals.length < Math.ceil(360 / step)) return [];
+  const spanPeak = Math.max(...winVals);
+  const spanMean = winVals.reduce((a, b) => a + b, 0) / winVals.length;
+  if (spanPeak < z.hr_max * 0.86) return [];
+
+  // Elevated core floor separating genuine Z4-Z5 surge from Z3 preface/cooldown
+  const coreFloor = Math.min(
+    z.hr_max * 0.86,
+    Math.max(z.hr_max * 0.8, baselineHr + 0.55 * (spanPeak - baselineHr))
+  );
+  if (coreFloor <= condFloor + 8) return [];
+
+  const subLen = span.endIdx - span.startIdx;
+  const subActive = new Array(subLen);
+  let totalCoreBins = 0;
+  for (let i = 0; i < subLen; i++) {
+    const v = smoothed[span.startIdx + i];
+    const isCore = v !== null && v >= coreFloor;
+    subActive[i] = isCore;
+    if (isCore) totalCoreBins += 1;
+  }
+  if (totalCoreBins < Math.ceil(180 / step)) return [];
+
+  const subBridged = [...subActive];
+  let i = 0;
+  while (i < subLen) {
+    if (subBridged[i]) {
+      i += 1;
+      continue;
+    }
+    let j = i;
+    while (j < subLen && !subBridged[j]) j += 1;
+    const gap = j - i;
+    if (i > 0 && j < subLen) {
+      if (gap <= shortGapBins) {
+        for (let k = i; k < j; k++) subBridged[k] = true;
+      } else if (gap <= longIntervalGapBins) {
+        let lw = 0;
+        for (let k = i - 1; k >= 0 && subActive[k]; k--) lw += 1;
+        let rw = 0;
+        for (let k = j; k < subLen && subActive[k]; k++) rw += 1;
+        if (Math.min(lw, rw) >= minWorkBoutBins) {
+          for (let k = i; k < j; k++) subBridged[k] = true;
+        }
+      }
+    }
+    i = j;
+  }
+
+  const minCoreBins = Math.ceil(180 / step);
+  const refined = [];
+  let s = 0;
+  while (s < subLen) {
+    if (!subBridged[s]) {
+      s += 1;
+      continue;
+    }
+    let e = s;
+    while (e < subLen && subBridged[e]) e += 1;
+    let ts = s;
+    let te = e;
+    while (ts < te && !subActive[ts]) ts += 1;
+    while (te > ts && !subActive[te - 1]) te -= 1;
+
+    if (te - ts >= minCoreBins) {
+      const absS = span.startIdx + ts;
+      const rawAbsE = span.startIdx + te;
+      const absE = trimCooldownTail(smoothed, absS, rawAbsE, baselineHr, coreFloor, step);
+      let keptCoreBins = 0;
+      const subVals = [];
+      for (let k = absS; k < absE; k++) {
+        const v = smoothed[k];
+        if (v !== null) {
+          subVals.push(v);
+          if (v >= coreFloor) keptCoreBins += 1;
+        }
+      }
+      const coreCaptureRatio = keptCoreBins / Math.max(1, totalCoreBins);
+      if (subVals.length >= minCoreBins && coreCaptureRatio >= 0.65) {
+        const subMean = subVals.reduce((a, b) => a + b, 0) / subVals.length;
+        const trimmedSec = span.durSec - (absE - absS) * step;
+        // Keep core candidate only when it captures the dominant high-intensity work & strips >=2m of lower-HR bloat
+        if (trimmedSec >= 120 && subMean >= spanMean + 6) {
+          refined.push({
+            startIdx: absS,
+            endIdx: absE,
+            startSec: absS * step,
+            endSec: absE * step,
+            durSec: (absE - absS) * step,
+            isRefinedCore: true,
+          });
+        }
+      }
+    }
+    s = e;
+  }
+  return refined;
+}
+
+/**
  * Automatically detect the primary Metcon / Conditioning segment (if any) inside an HR session.
  * Returns an array of segment objects (currently 0 or 1 primary `metcon` segment).
  */
@@ -485,7 +749,7 @@ export function detectWorkoutSegments(hrSession, { dayPlan = null, dayLogs = [],
     }
   }
 
-  // Extract contiguous spans
+  // Extract contiguous spans (with cooldown tail trimming + peak-adaptive high-intensity core refinement)
   const rawSpans = [];
   let s = 0;
   while (s < bridged.length) {
@@ -501,9 +765,37 @@ export function detectWorkoutSegments(hrSession, { dayPlan = null, dayLogs = [],
     while (trimS < trimE && !active[trimS]) trimS += 1;
     while (trimE > trimS && !active[trimE - 1]) trimE -= 1;
 
-    const durSec = (trimE - trimS) * step;
-    if (durSec >= sprintMinDurSec && durSec <= maxDurSec) {
-      rawSpans.push({ startIdx: trimS, endIdx: trimE, startSec: trimS * step, endSec: trimE * step, durSec });
+    const rawDurSec = (trimE - trimS) * step;
+    if (rawDurSec >= sprintMinDurSec && rawDurSec <= maxDurSec) {
+      const broadSpan = { startIdx: trimS, endIdx: trimE, startSec: trimS * step, endSec: trimE * step, durSec: rawDurSec };
+      // Trim monotonic post-peak cooldown tail off the broad span
+      const coolEnd = trimCooldownTail(smoothed, trimS, trimE, baselineHr, condFloor, step);
+      const coolDur = (coolEnd - trimS) * step;
+      if (coolDur >= sprintMinDurSec) {
+        rawSpans.push({
+          startIdx: trimS,
+          endIdx: coolEnd,
+          startSec: trimS * step,
+          endSec: coolEnd * step,
+          durSec: coolDur,
+          isRefinedCore: false,
+        });
+      }
+      // Also generate peak-adaptive Z4-Z5 core candidates inside high-intensity broad spans
+      const coreSpans = extractRefinedCoreSpans(
+        smoothed,
+        broadSpan,
+        baselineHr,
+        condFloor,
+        z,
+        step,
+        shortGapBins,
+        longIntervalGapBins,
+        minWorkBoutBins
+      );
+      for (const cs of coreSpans) {
+        rawSpans.push(cs);
+      }
     }
     s = e;
   }
@@ -514,6 +806,7 @@ export function detectWorkoutSegments(hrSession, { dayPlan = null, dayLogs = [],
 
   const totalSec = samples.length * step;
   const anchors = extractLogAnchors(hrSession, dayLogs, condBlocks);
+  const loggedDurations = extractLoggedDurations(dayLogs, condBlocks);
 
   let best = null;
   for (const span of rawSpans) {
@@ -558,12 +851,12 @@ export function detectWorkoutSegments(hrSession, { dayPlan = null, dayLogs = [],
     if (floorAboveBaseline < minFloorElev) continue;
 
     const durMin = span.durSec / 60;
-    // Base physiological score
+    // Base physiological score (balanced duration saturation so bloated warm-up+cooldown spans don't beat sharp Z5 sprints)
     let score =
       elevAboveBaseline * 1.4 +
       Math.max(0, floorAboveBaseline) * 1.1 +
       (meanHr / z.hr_max) * 40 +
-      Math.min(durMin, 20) * 1.2 +
+      Math.min(durMin, 15) * 0.6 +
       activeRatio * 10;
 
     // Slight preference for conditioning blocks occurring after initial 20% warm-up
@@ -572,22 +865,36 @@ export function detectWorkoutSegments(hrSession, { dayPlan = null, dayLogs = [],
       score += 8;
     }
 
-    // Signal 2: Fuse PlanBundle conditioning blocks & AppLogs check-off timestamps
+    // Signal 2: Fuse PlanBundle conditioning blocks & AppLogs check-off timestamps / logged finish times
     let matchedBlockKey = "";
-    let planBoost = 0;
+    let planBoost = -Infinity;
     for (const blk of condBlocks) {
       let bBoost = 6; // Day genuinely has conditioning
-      if (blk.prescribed_min) {
-        const diffFrac = Math.abs(durMin - blk.prescribed_min) / blk.prescribed_min;
-        if (diffFrac <= 0.25) bBoost += 22;
-        else if (diffFrac <= 0.45) bBoost += 12;
+      const loggedMin = loggedDurations.get(blk.block_key) || null;
+      if (loggedMin) {
+        const logDiff = Math.abs(durMin - loggedMin) / loggedMin;
+        if (logDiff <= 0.25) bBoost += 26;
+        else if (logDiff <= 0.45) bBoost += 10;
+        else if (durMin > loggedMin * 1.6) bBoost -= 16;
+      } else if (blk.prescribed_min) {
+        if (blk.is_cap) {
+          // For Time cap: expected actual work is ~55%-110% of cap; heavily exceeding cap indicates warm-up/cooldown bleed
+          if (durMin >= blk.prescribed_min * 0.55 && durMin <= blk.prescribed_min * 1.15) bBoost += 22;
+          else if (durMin <= blk.prescribed_min * 1.35) bBoost += 10;
+          else if (durMin > blk.prescribed_min * 1.4) bBoost -= 18;
+        } else {
+          const diffFrac = Math.abs(durMin - blk.prescribed_min) / blk.prescribed_min;
+          if (diffFrac <= 0.25) bBoost += 22;
+          else if (diffFrac <= 0.45) bBoost += 12;
+          else if (durMin > blk.prescribed_min * 1.5) bBoost -= 14;
+        }
       }
       // Check timestamp anchor for this block (apply at most once per block)
       for (const anc of anchors) {
         if (anc.block_key === blk.block_key) {
-          // Check-off usually happens right after finishing the conditioning block (0..8m after endSec)
+          // Check-off usually happens right after finishing the conditioning block (0..12m after endSec)
           const endDiffMin = (anc.offset_sec - span.endSec) / 60;
-          if (endDiffMin >= -2 && endDiffMin <= 10) {
+          if (endDiffMin >= -2 && endDiffMin <= 12) {
             bBoost += 24;
             break;
           }
@@ -598,7 +905,9 @@ export function detectWorkoutSegments(hrSession, { dayPlan = null, dayLogs = [],
         matchedBlockKey = blk.block_key;
       }
     }
-    score += planBoost;
+    if (condBlocks.length > 0 && Number.isFinite(planBoost)) {
+      score += planBoost;
+    }
 
     if (!best || score > best.score) {
       best = { span, score, matchedBlockKey, elevAboveBaseline, floorAboveBaseline, activeRatio };

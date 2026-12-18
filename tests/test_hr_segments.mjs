@@ -530,3 +530,90 @@ test("detectWorkoutSegments bridges up to 180s inter-block rest valleys when int
     `Expected >180s valley (210s) to stay unbridged, got ${unbridgedOverCap[0].duration_sec / 60}m`
   );
 });
+
+test("detectWorkoutSegments isolates a 5m Z5 sprint from a preceding Z3 gymnastics shelf and trailing cooldown + finisher", () => {
+  // Modeled on a heavy hybrid session: 55m WL/Strength (~112-145), 55-62.5m Z3 gymnastics/setup (133-148 w/ 45s dip to 117),
+  // 62.5-67.5m 5m Z5 sprint (162-174), 67.5-70m exponential cooldown (165->117), 70-72m band pull-aparts (127-130), 72-76m cool (104)
+  const sprintHybrid = [
+    ...makeBinnedCurve([
+      [15, 118],
+      [20, (i) => (i % 10 < 2 ? 148 : 122)],
+      [20, (i) => (i % 10 < 2 ? 142 : 114)],
+      [5, (i) => (i % 6 === 0 ? 148 : 136)], // 55-60m Z3/low-Z4 gymnastics
+    ]),
+    123, 119, 117, 116, // 60-61m brief 45s dip
+    142, 143, 143, 142, // 61-62m setup/practice reps
+    127, 126, 154, 165, // 62-63m Metcon starts at 62:30!
+    162, 163, 161, 161, // 63-64m
+    161, 164, 164, 169, // 64-65m
+    166, 171, 169, 168, // 65-66m
+    170, 169, 169, 174, // 66-67m
+    171, 173, 171, 166, // 67-68m Metcon finishes ~67:24!
+    165, 159, 157, 153, // 68-69m cooldown decay
+    148, 141, 135, 125, // 69-70m cooldown decay
+    117, 119, 127, 130, // 70-71m band pull-aparts bump
+    129, 125, 118, 116, // 71-72m
+    ...makeBinnedCurve([[4, 104]]),
+  ];
+
+  const sess = {
+    hr_workout_id: "gh:z5-sprint-hybrid",
+    start_iso: "2026-12-18T10:23:00Z",
+    end_iso: "2026-12-18T11:39:00Z",
+    duration_sec: sprintHybrid.length * 15,
+    sample_step_sec: 15,
+    hr_samples: sprintHybrid,
+  };
+
+  const dayPlan = {
+    blocks: [
+      { block_key: "1", title: "1. Classic Snatch (18m)", format: "wave", items: [] },
+      { block_key: "4", title: "4. Strict Gymnastics (9m)", format: "straight_sets", items: [] },
+      {
+        block_key: "5",
+        title: "5. [OPT] 15-12-9 HPC & Burpee Sprint + Pull-Aparts (10m total)",
+        format: "for_time",
+        items: [
+          {
+            exercise: "For Time (7:00 cap): 15-12-9 Hang Power Cleans | 15-12-9 Bar-Facing Burpees + Pull-Aparts 3x15",
+            display_title: "• For Time (7:00 cap, est. 5:20-6:00):",
+          },
+        ],
+      },
+    ],
+  };
+
+  // 1. extractConditioningBlocks prefers explicit "For Time (7:00 cap)" over "(10m total)" in title
+  const condBlks = extractConditioningBlocks(dayPlan);
+  assert.equal(condBlks.length, 1);
+  assert.equal(condBlks[0].prescribed_min, 7);
+  assert.equal(condBlks[0].is_cap, true);
+
+  // 2. With plan + logged "4:54" note: isolates exact ~5-6m sprint (NOT 16-17m!)
+  const withPlanAndLog = detectWorkoutSegments(sess, {
+    dayPlan,
+    dayLogs: [
+      { block_key: "5", done: true, updated_at: "2026-12-18T11:41:00Z", notes: "" },
+      { block_key: "5", done: false, updated_at: "2026-12-18T11:41:09Z", notes: "4:54" },
+    ],
+    hrZones: { hr_max: 176 },
+  });
+  assert.equal(withPlanAndLog.length, 1);
+  assert.equal(withPlanAndLog[0].linked_block_key, "5");
+  assert.ok(
+    withPlanAndLog[0].start_offset_sec >= 62 * 60 && withPlanAndLog[0].start_offset_sec <= 63 * 60,
+    `Expected sprint start ~62.5m (skipping Z3 preface), got ${withPlanAndLog[0].start_offset_sec / 60}m`
+  );
+  assert.ok(
+    withPlanAndLog[0].end_offset_sec >= 67 * 60 && withPlanAndLog[0].end_offset_sec <= 68.75 * 60,
+    `Expected sprint end ~68m (trimming cooldown + pull-aparts), got ${withPlanAndLog[0].end_offset_sec / 60}m`
+  );
+  assert.ok(withPlanAndLog[0].duration_sec <= 6.5 * 60, `Expected <=6.5m duration, got ${withPlanAndLog[0].duration_sec / 60}m`);
+  assert.ok(withPlanAndLog[0].avg_hr >= 162, `Expected high Z5 avg HR >=162, got ${withPlanAndLog[0].avg_hr}`);
+
+  // 3. Even with ZERO plan and ZERO logs (pure HR curve), core refinement still isolates the 5-6m sprint cleanly!
+  const pureCurve = detectWorkoutSegments(sess, { hrZones: { hr_max: 176 } });
+  assert.equal(pureCurve.length, 1);
+  assert.ok(pureCurve[0].start_offset_sec >= 62 * 60, `Pure curve expected start >=62m, got ${pureCurve[0].start_offset_sec / 60}m`);
+  assert.ok(pureCurve[0].duration_sec <= 6.5 * 60, `Pure curve expected <=6.5m, got ${pureCurve[0].duration_sec / 60}m`);
+});
